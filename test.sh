@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Runs the board in a private Rex server with a worker made of shell, and checks the whole path of a task.
+# Your own sessions aren't touched. KEEP=1 leaves the server up and prints how to reach it.
+set -uo pipefail
+cd "$(dirname "$0")"; repo=$PWD
+if [ $# = 0 ]; then # both parts at once, each with a server of its own
+  ./test.sh board & board=$!; ./test.sh pictures & pictures=$!
+  wait $board; board=$?; wait $pictures; exit $((board + $?))
+fi
+dir=$(mktemp -d "${TMPDIR:-/tmp}/rex-board.XXXXXX"); dir=$(cd "$dir" && pwd -P)
+mkdir -p "$dir"/{rex,state,tasks}
+ln -s "$repo" "$dir/rex/board"
+cat > "$dir/worker.sh" <<'W'
+printf -- '---\nstate: needs-input\nstep: waiting for a color\n---\n' > "$1/status.md"
+printf '## Which color?\n' > "$1/questions.md"
+read -r line; echo "GOT $line"
+printf -- '---\nstate: done\nstep: painted\npr: https://example.com/1\n---\n' > "$1/status.md"
+cp "$1"/inbox/001-message.md "$1/result.md"
+sleep 60
+W
+cat > "$dir/rex/extra.lua" <<'L'
+return function(board)
+  board.decorate = function(t) if t.slug == "extended" then t.badge = "BADGE" end end
+  board.keys[1] = { key = "z", title = "zed", when = function(t) return t.state == "done" end,
+    run = function(b, t) return true, "zed " .. t.slug end }
+end
+L
+cat > "$dir/rex/init.lua" <<L
+rex.plugin{ name = "board", module = "board", settings = { title = "Test", dir = "$dir/tasks", every = 1, extend = "extra",
+  workers = { default = { "sh", "$dir/worker.sh", "{dir}" } },
+  keys = { { key = "p", title = "PR", run = { "sh", "-c", "echo opened \$1", "sh", "{status.pr}" } } },
+  hooks = { { state = "done", run = { "sh", "-c", "echo \$1 >> $dir/hook", "sh", "{slug}" } } } } }
+L
+unset REX_BLOCK REX_SESSION REX_SERVER; export XDG_CONFIG_HOME=$dir XDG_CACHE_HOME=$dir/cache
+mkdir "$dir/tmp" # and its terminals know this server, not the one you use
+REX_SERVER="unix://$dir/s" TMPDIR="$dir/tmp" rex server run --listen "unix://$dir/s" --state-dir "$dir/state" --config "$dir/rex/init.lua" --no-fs > "$dir/log" 2>&1 & pid=$!
+r() { rex -S "unix://$dir/s" "$@"; }
+done_() { [ -n "${KEEP:-}" ] && { echo "rex -S unix://$dir/s   (pid $pid)"; return; }; kill $pid; wait $pid 2>/dev/null; rm -rf "$dir"; }
+trap done_ EXIT
+row() { screen | grep -n "$1" | head -1 | cut -d: -f1; }
+click() { r send -s "$s" -b "$B" $'\e[<0;8;'"$1"$'M\e[<0;8;'"$1"'m'; sleep 0.2; }
+fails=0
+check() { # check NAME PATTERN COMMAND…: retried for 6 s
+  local name=$1 want=$2 out; shift 2
+  for _ in $(seq 20); do out=$("$@" 2>&1); grep -qE -- "$want" <<< "$out" && { echo "ok   $name"; return; }; sleep 0.3; done
+  echo "FAIL $name: no /$want/ in:"; head -30 <<< "$out"; fails=$((fails + 1))
+}
+for _ in $(seq 20); do r session ls > /dev/null 2>&1 && break; sleep 0.2; done
+s=$(r api call session.create '{"label":"t"}' | grep -oE 'session:[0-9a-f-]+')
+B=$(r api call -s "$s" session.new_window '{"layout":{"block":{"flavor":"board.main.tasks"}}}' | grep -oE 'block:[0-9a-f-]+')
+r block call -s "$s" -b "$B" resize '{"columns":100,"rows":30}' > /dev/null
+m() { r block call -s "$s" -b "$B" "$@"; }
+screen() { r capture -s "$s" -b "$B"; }
+key() { for k in "$@"; do r send-key -s "$s" -b "$B" "$k"; sleep 0.15; done; }
+
+once() { # check a call that must not be repeated
+  local name=$1 want=$2 out; shift 2; out=$("$@" 2>&1)
+  if grep -qE -- "$want" <<< "$out"; then echo "ok   $name"; else echo "FAIL $name: no /$want/ in: $out"; fails=$((fails + 1)); fi
+}
+finish() {
+  check "no plugin errors" "^0$" sh -c "grep -E 'level=(ERROR|WARN)' $dir/log | grep -vc 'no task nope'; true"
+  [ -n "${KEEP:-}" ] && screen
+  [ $fails = 0 ] || { grep 'plugin=board' "$dir/log" | grep -v ' INFO  plugin' | cut -c1-400 | tail; echo "$1: $fails failed"; exit 1; }
+  echo "$1: all passed"; exit
+}
+
+pictures() { # of 320×160 pixels, the right half blue, and files that can't be drawn
+  local notes=$dir/tasks/looks/notes red='25[0-9];[0-9];[0-9]' green='[0-9]?[0-9];25[0-9];[0-9]?[0-9]' blue='[0-9];[0-9];25[0-9]' line
+  png() { printf 'iVBORw0KGgoAAAANSUhEUgAAAUAAAACgAQMAAABHbSffAAAABlBMVE%sAAAAL0lEQVR42u3KoQEAAAwCIP9/envAaIRMUlwRURRFURRFURRFURRFURRFURRFcREfwMx0NTexquUAAAAASUVORK5CYII=' "$1" | base64 -d; }
+  looks() { m page '{"slug":"looks","width":60}'; }
+  rows() { r capture -s "$s" -b "$B" --format=vt | grep -cE "48;2;($1)[;m]"; } # of the screen, with this color
+  marked() { screen | grep '^▌'; }
+  mkdir -p "$notes"; echo "# Looks" > "$notes/../task.md"
+  png X/AAAAAP9sof2O > "$notes/red.png"; png UA/wAAAP9CAZHO > "$notes/green.png"; touch "$notes/empty.png"; echo "not a video" > "$notes/bad.mp4"
+  printf '![Left half](notes/red.png)\nWords after it\n![Broken](notes/empty.png)\n![A film](notes/bad.mp4)\n![Gone](notes/gone.mp4)\n\n> [!NOTE]\n> ![In a note](notes/green.png)\n' > "$notes/../result.md"
+  if command -v ffmpeg > /dev/null; then
+    ffmpeg -loglevel error -f lavfi -i color=white:s=320x160:d=2 -pix_fmt yuv420p "$notes/real.mp4"; printf '\n![A real one](notes/real.mp4)\n' >> "$notes/../result.md"
+  fi
+  sleep 1; m refresh > /dev/null
+  check "an empty picture is a warning" "can't draw empty.png: not a PNG" looks
+  check "so is a video no tool can read" "can't draw bad.mp4: no " looks
+  check "and a missing file" "no file notes/gone.mp4" looks
+  check "a picture's button has its size" "1  ▣ View   o  ⧉  Open in app   320×160" looks
+  check "a video's button, without a still" "▣ A film.n3  ▶ Play   o  ⧉  Open in app   0.0 MB" looks
+  check "no button for a missing file" "▣ Gone.n.n" looks
+  m resize '{"columns":100,"rows":60}' > /dev/null; m open '{"slug":"looks"}' > /dev/null
+  if command -v sips magick convert > /dev/null; then
+    check "a picture as text is its room" "drawn here in 40×10 cells" looks
+    check "a picture is drawn" "^10$" rows "$red"
+    check "a second one, in a note" "^10$" rows "$green"
+    if [ -f "$notes/real.mp4" ]; then
+      check "a video has its length" "5  ▶ Play   o  ⧉  Open in app   0:02" looks
+      check "and a still" "^10$" rows "25[0-9];25[0-9];25[0-9]"
+    else echo "skip a video's still: no ffmpeg"; fi
+    m resize '{"columns":30,"rows":60}' > /dev/null; check "narrower in a narrow pane" "^7$" rows "$red"
+    m resize '{"columns":100,"rows":10}' > /dev/null; check "lower in a low one" "in 24×6 cells" looks
+    m resize '{"columns":100,"rows":60}' > /dev/null; key a; check "still there above the text field" "^10$" rows "$red"; key esc
+    check "small copies are kept, one a size" "^3$" sh -c "ls $dir/cache/rex-board | grep -c \"^$(printf %s "$notes/red.png" | cksum | tr ' ' -)\""
+    cp "$notes/green.png" "$notes/red.png"; check "a changed file is drawn again" "^20$" rows "$green"
+    check "in place of the old one" "^0$" rows "$red"
+  else echo "skip drawing: no sips or ImageMagick"; fi
+  check "text after it starts below" "^ Words after it" screen
+  line=$(row 'Left half'); r send -s "$s" -b "$B" $'\e[<0;5;'"$((line + 2))"$'M\e[<32;9;'"$((line + 4))"$'M\e[<0;9;'"$((line + 4))"'m'
+  check "a picture is copied as its caption" '"data": ?"▣ Left half"' m clipboard_read
+  viewer() { r capture -s "$s" -b board-viewer 2>&1; }
+  vkey() { for k in "$@"; do r send-key -s "$s" -b board-viewer "$k"; done; }
+  click "$(row 'Left half')"; check "a click on a picture views it" "Left half .*←→ 1/[45]" viewer
+  vkey right right; check "the next ones with an arrow" "3/[45]" viewer
+  vkey esc; check "esc closes it" "not found" viewer
+  key 1; check "a number views it too" "Left half" viewer
+  sleep 0.6; r send -s "$s" -b board-viewer $'\e[<0;9;9M\e[<0;9;9m'; check "a click closes it" "not found" viewer
+  check "the cursor is at its button" "▌1  ▣ View" marked
+  key down; check "and steps over a picture" "▌Words after it" marked
+  key up o; check "o opens it in its app" "no app client" screen
+  key enter; check "enter views it" "Left half" viewer
+  r api call server.plugin_restart '{"name":"board"}' > /dev/null; check "a viewer the board finds when it starts is closed" "not found" viewer
+  check "a viewer leaves no files" "^0$" sh -c "ls $dir/tmp | grep -c view"
+  key esc; check "nothing is left in the list" "^0$" rows "$green|$blue"
+}
+if [ "$1" = pictures ]; then pictures; finish pictures; fi
+
+check "empty board" "No tasks yet" screen
+once "new task" '"slug": ?"paint-the-door"' m new '{"text":"Paint the door\n\nIn the hall."}'
+once "same title gets its own folder" '"slug": ?"paint-the-door-2"' m new '{"text":"Paint the door"}'
+m archive '{"slug":"paint-the-door-2"}' > /dev/null
+check "listed under To do" "To do  1" screen
+check "unknown slug says so" "no task nope" m open '{"slug":"nope"}'
+sleep 1; key down s
+check "worker started and asks" "Needs you  1" screen
+check "its step is shown" "waiting for a color" screen
+key enter
+check "page shows the question" "Which color" screen
+key a; r send -s "$s" -b "$B" "Blue, not Синий"; key enter
+check "answer reached the inbox" "^Blue, not Синий$" cat "$dir/tasks/paint-the-door/inbox/001-message.md"
+check "worker was told and finished" '"state": ?"done"' m tasks
+check "page shows the result" "Result" screen
+check "hook ran once" "^1$" sh -c "sleep 1.5; grep -c paint-the-door $dir/hook"
+key p
+check "own key ran with the PR" "opened https://example.com/1" screen
+key z
+check "extension key" "zed paint-the-door" screen
+r api call -s "$s" session.close_window "{\"window_id\":\"$(grep -oE 'window:[0-9a-f-]+' "$dir/tasks/paint-the-door/run.json")\"}" > /dev/null; sleep 1.5
+page() { m page '{"slug":"paint-the-door","width":60}'; }
+cat > "$dir/tasks/paint-the-door/result.md" <<'R'
+**Bold** and ==marked==, see ![the door](door.png).
+
+| Door | State |
+| --- | --- |
+| Front | PASS |
+
+```mermaid
+flowchart TD
+  A[Sand] --> B{Smooth?}
+  B -->|no| A
+  B -->|yes| C[Paint]
+```
+
+```mermaid
+sequenceDiagram
+  Me->>Door: knock
+```
+
+```mermaid
+gantt
+```
+
+```chart
+Coat one: 2 h
+```
+
+- one two three four five six seven eight nine ten eleven twelve last
+
+### Details
+hidden words
+R
+check "table drawn" "Front │ PASS" page
+check "marks are gone" "Bold and marked, see" page
+check "branch drawn" "yes ──▶│ Paint │" page
+check "arrow back drawn" "↑ Sand" page
+check "messages drawn" "├─+▶│" page
+check "chart drawn" "Coat one +█+ 2 h" page
+check "long list item wraps under its text" "n  (eleven )?(twelve )?last" page
+check "unknown diagram is a warning" "only flowchart" page
+check "missing file is a warning" "no file door.png" page
+cp "$dir/tasks/paint-the-door/result.md" "$dir/short.md"; for _ in $(seq 1000); do echo word; done >> "$dir/tasks/paint-the-door/result.md"
+check "a long report is a warning" "about 6 min to read" page
+cp "$dir/short.md" "$dir/tasks/paint-the-door/result.md"
+check "details are folded" "▸ Details +1 line" page
+touch "$dir/tasks/paint-the-door/door.png"; m refresh > /dev/null
+m resize '{"columns":100,"rows":80}' > /dev/null; key d
+check "d opens the details" "hidden words" screen
+key d; check "d folds them again" "▸ Details" screen
+click "$(row '▾━ Result')"; check "a click folds a whole part" "▸ Result" screen; click "$(row '▸ Result')"
+check "the step has its own part" "▾━ Now" screen
+click "$(row '▸ Details')"; check "a click opens one section" "hidden words" screen
+click "$(row '▾ Details')"; check "a click folds it" "▸ Details" screen
+key tab tab tab; until_fold() { for _ in 1 2 3 4 5 6; do screen | tail -1 | grep -q 'enter unfold' && return; key tab; done; }
+key esc enter; until_fold; key enter; check "tab and enter open one" "▾" screen
+key d d
+m resize '{"columns":202,"rows":40}' > /dev/null
+check "centered in a wide pane" "^ {40}? ?Test / paint" screen
+m resize '{"columns":100,"rows":30}' > /dev/null
+mkdir "$dir/tasks/asks"; echo "# Asks" > "$dir/tasks/asks/task.md"
+printf -- '---\nstate: needs-input\n---\n- [x] 1. **Sand it** well (Proof: run 5)\n- [ ] 2. Paint it\n' > "$dir/tasks/asks/status.md"
+printf '## Paint it?\nOptions: yes, red (recommended) · no · later\n' > "$dir/tasks/asks/questions.md"
+m refresh > /dev/null; m open '{"slug":"asks"}' > /dev/null
+check "the points asked for are a list" "✓ Sand it well$" sh -c "$(declare -f screen r); dir=$dir s=$s B=$B; screen | sed 's/ *$//'"
+check "options have numbers" "1 ○ yes, red" screen
+key 2
+check "a number picks an option" "2 ◉ no" screen
+check "nothing is sent yet" "^absent$" sh -c "ls $dir/tasks/asks/inbox 2> /dev/null || echo absent"
+key esc; check "esc drops the choice" "2 ○ no" screen
+marked() { screen | grep '▌' | head -1; }
+click "$(row '▸ Task')"; click "$(row '▾━ Task')"
+for _ in $(seq 25); do marked | grep -q '1 ○ yes' && break; key up; done
+key down; check "down goes to the next line" "▌ +2 ○ no" marked
+key enter; check "enter picks the line's answer" "2 ◉ no" screen
+key up enter; check "enter on another answer picks that one" "1 ◉ yes" screen
+key esc
+click "$(row '3 ○ later')"
+check "a click picks an option" "3 ◉ later" screen
+key enter enter
+check "the choice is sent" '^Answer to "Paint it\?": later$' cat "$dir/tasks/asks/inbox/001-message.md"
+check "and only once" "^1$" sh -c "ls $dir/tasks/asks/inbox | grep -c ."
+check "the sent answer is marked" "3 ✓ later" screen
+key esc; click "$(row 'Paint the door')"
+check "a click opens a task" "Test / paint-the-door" screen
+line=$(row '━ Now'); r send -s "$s" -b "$B" $'\e[<0;2;'"$((line + 1))"$'M\e[<32;8;'"$((line + 1))"$'M\e[<0;8;'"$((line + 1))"'m'
+check "dragging copies the text" '"data": ?"painted"' m clipboard_read
+check "and says so" "copied 7 characters" screen
+top=$(screen | sed -n 4p); r send -s "$s" -b "$B" $'\e[<65;8;9M'; sleep 0.3
+check "the wheel scrolls" "^moved$" sh -c "[ \"\$1\" != \"\$2\" ] && echo moved" sh "$top" "$(screen | sed -n 4p)"
+check "guide" "How to write for the task page" m guide
+check "preview" "• one" m preview '{"text":"- one"}'
+key s
+check "a second start asks first" "s again to start" screen
+key esc
+mkdir "$dir/tasks/extended"; echo "# From outside" > "$dir/tasks/extended/task.md"
+check "a folder made by hand appears" "From outside .*BADGE" screen
+key n T w o ctrl+j b o d y enter
+check "task written in the composer" "body" cat "$dir/tasks/two/task.md"
+key n; r send -s "$s" -b "$B" "Tree world"; key left left left left left backspace backspace; r send -s "$s" -b "$B" "e "; key home delete t end shift+enter
+r send -s "$s" -b "$B" "one two three"; key up home; r send -s "$s" -b "$B" "A "; key down end alt+backspace; r send -s "$s" -b "$B" "3"; key enter
+check "the cursor goes anywhere in the text" "A tree world +one two 3$" sh -c "tr '\n' ' ' < \"$dir/tasks/a-tree-world/task.md\" | sed 's/ *$//'"
+long=$(printf 'word%s ' $(seq 300)); key n; r api call -s "$s" block.event "{\"block_id\":\"$B\",\"event\":{\"type\":\"paste\",\"payload\":{\"text\":\"$long\"}}}" > /dev/null
+check "a long text grows to the middle and scrolls" "↑ [0-9]+" screen
+check "the list stays above it" "Done" screen
+check "with a gap" "^gap$" sh -c "[ -z \"\$(echo \"\$1\" | sed -n 15p | tr -d ' ')\" ] && echo gap" sh "$(screen)"
+key cmd+up; check "up reaches its covered top" "› word1 word2" screen
+key enter; check "a long first line is cut for the title only" "word300" cat "$dir"/tasks/word1-word2-word3-word4-word5-word6-word/task.md
+m archive '{"slug":"a-tree-world"}' > /dev/null; m archive '{"slug":"word1-word2-word3-word4-word5-word6-word"}' > /dev/null
+m open '{"slug":"extended"}' > /dev/null; r api call server.plugin_restart '{"name":"board"}' > /dev/null
+check "page survives a plugin restart" "Test / extended" screen
+key x x
+check "archived" "^absent$" sh -c "ls -A $dir/tasks/extended | grep -q archived && echo absent"
+finish board

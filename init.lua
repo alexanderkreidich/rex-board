@@ -1,0 +1,1020 @@
+-- A task board for Rex. Tasks are folders of plain files; workers are any command in a Rex tab.
+-- Set it up in init.lua: rex.plugin{ name = "work", module = "board", settings = { dir = "~/work/tasks" } }. See README.md.
+
+local markdown = require("board.markdown")
+local composer = require("board.composer")
+local picture = require("board.picture")
+local HOME = os.getenv("HOME")
+local HERE = "" -- this folder, for the guide's path
+for dir in package.path:gmatch("([^;]*)%?%.lua") do
+  local f = io.open(dir .. "board/REPORT.md")
+  if f then
+    f:close()
+    HERE = dir .. "board"
+    break
+  end
+end
+
+local DEFAULTS = {
+  title = "Board",
+  every = 4, -- seconds between reads of the folder
+  groups = { -- the list, top to bottom. A state no group names goes to the first group without `states`.
+    { title = "Needs you", states = { "needs-input", "failed" }, glyph = "?", color = "yellow" },
+    { title = "In progress", glyph = "●", color = "cyan", live = true }, -- live: says so when the worker's tab is gone
+    { title = "To do", states = { "todo" }, glyph = "○" },
+    { title = "Done", states = { "done" }, glyph = "✓", color = "green", show = 5 },
+  },
+  page = { -- a task's page: files of its folder, in this order. `states` limits a part to those states; `fold` starts it folded
+    -- under another part; `steps` shows only its `- [x]` lines, as a list without their proofs
+    { title = "Now", step = true }, -- the step from status.md
+    { title = "Asks you", file = "questions.md", states = { "needs-input" }, color = "yellow" },
+    { title = "Asked for", file = "status.md", steps = true },
+    { title = "Result", file = "result.md", color = "green" },
+    { title = "Task", file = "task.md", fold = true },
+    { title = "Status", file = "status.md", fold = true },
+  },
+  folds = { "details", "technical", "evidence", "log", "checklist", "(answered", "(closed", "Технические", "Детали", "Подробности" }, -- sections folded by how their heading starts
+  minutes = 5, -- the longest result.md may take to read, folded parts too; the `page` method warns above it
+  width = 120, -- the board's column, in the middle of a wider pane
+  picture = 12, -- the most rows a picture's preview may take, and never over 0.6 of the pane; 0 leaves only its buttons
+  guide = HERE .. "/REPORT.md", -- how a worker writes for the page; {guide} in a command
+  workers = { -- `worker: NAME` in task.md picks one
+    default = { "claude", "Read {dir}/task.md and do it. Keep {dir}/status.md current: front matter `state` (working, "
+      .. "needs-input, done, failed) and `step`, one short line. Questions go to questions.md, the outcome to result.md: "
+      .. "write both as {guide} says." },
+  },
+  message = "Read {file} and do what it says.", -- typed into the worker's tab when you write to it
+  keys = {}, -- { key = "p", title = "PR", open = "{status.pr}" } or { key = "m", title = "merge", run = { "gh", … } }
+  hooks = {}, -- { state = "done", run = { "say", "{title}" } }; without `state`, on every change
+}
+
+local config = {}
+for k, v in pairs(DEFAULTS) do config[k] = v end
+for k, v in pairs(rex.settings or {}) do config[k] = v end
+assert(config.dir, "board: settings.dir, the folder of tasks, is required")
+config.dir = config.dir:gsub("^~", HOME):gsub("/$", "")
+config.guide = config.guide:gsub("^~", HOME)
+
+-- What an extension gets (settings.extend = "module", a module returning function(board)).
+local board = { config = config, tasks = {}, keys = {}, hooks = {}, decorate = nil, fences = markdown.fences }
+local blocks, by_slug, known, problem, loading, loaded = {}, {}, {}, nil, false, false
+board.blocks = blocks -- the open boards, as keys
+
+-- ---------- files ----------
+
+local function read(path)
+  local f = io.open(path, "r")
+  if not f then return "" end
+  local text = f:read("*a")
+  f:close()
+  return text or ""
+end
+
+local function write(path, text) -- whole or not at all
+  local f = assert(io.open(path .. ".tmp", "w"))
+  f:write(text)
+  f:close()
+  assert(os.rename(path .. ".tmp", path))
+end
+
+local function front(text) -- the `key: value` lines between the first two `---`, and the text after them
+  local head, body = text:match("^%-%-%-\n(.-)\n%-%-%-[^\n]*\n?(.*)$")
+  local out = {}
+  for line in ((head or "") .. "\n"):gmatch("([^\n]*)\n") do
+    local k, v = line:match("^([%w_-]+):%s*(.-)%s*$")
+    if k and v ~= "" then out[k] = v:match('^"(.*)"$') or v:match("^'(.*)'$") or v end
+  end
+  return out, body or text
+end
+
+-- "{dir}", "{status.pr}" … filled in from a task; nil when a value is missing, so a key without its PR isn't offered.
+local function fill(template, task, extra)
+  local missing = false
+  local text = template:gsub("{([%w_.-]+)}", function(path)
+    local v = extra and extra[path]
+    if path == "guide" then v = config.guide end
+    if v == nil then
+      v = task
+      for part in path:gmatch("[^.]+") do v = type(v) == "table" and v[part] or nil end
+    end
+    if v == nil or v == "" then missing = true end
+    return tostring(v)
+  end)
+  return not missing and text or nil
+end
+
+local function fill_all(list, task, extra)
+  local out = {}
+  for i, x in ipairs(list) do
+    out[i] = fill(x, task, extra)
+    if not out[i] then return nil end
+  end
+  return out
+end
+
+local function has(list, x)
+  for _, y in ipairs(list or {}) do if y == x then return true end end
+  return false
+end
+
+local function group_of(state)
+  local rest
+  for i, g in ipairs(config.groups) do
+    if has(g.states, state) then return i end
+    if not g.states then rest = rest or i end
+  end
+  return rest or #config.groups
+end
+
+-- ---------- tasks ----------
+
+local STAT = [[cd "$1" || exit 1
+case $(uname) in Linux) set -- -c '%Y %n';; *) set -- -f '%m %N';; esac
+stat "$@" */*.md */run.json */.archived 2>/dev/null; true]]
+
+local function load_task(slug, times, alive)
+  local old, dir = by_slug[slug], config.dir .. "/" .. slug
+  local stamp = {}
+  for file, time in pairs(times) do stamp[#stamp + 1] = file .. time end
+  table.sort(stamp)
+  stamp = table.concat(stamp, "/")
+  local t = old
+  if not old or old.stamp ~= stamp then
+    local task, body = front(read(dir .. "/task.md"))
+    local run = times["run.json"] and rex.json.decode(read(dir .. "/run.json")) or {}
+    local status, progress = front(read(dir .. "/status.md"))
+    local _, ticked = progress:gsub("%f[^%z\n]%s*[-*] %[[xX]%]", "")
+    local _, open = progress:gsub("%f[^%z\n]%s*[-*] %[ %]", "")
+    t = { slug = slug, dir = dir, stamp = stamp, task = task, run = run, status = status, ticked = ticked, steps = ticked + open,
+      title = task.name or body:match("^%s*#%s+([^\n]+)") or body:match("\n#%s+([^\n]+)") or slug,
+      at = times["status.md"] or times["task.md"] }
+    t.state = t.status.state or (run.block and "starting") or "todo"
+    t.group = group_of(t.state)
+  end
+  t.live = alive[t.run.block or ""] or false
+  return t
+end
+
+local function redraw() for b in pairs(blocks) do b:redraw() end end
+
+local function run_command(argv, task, b, from)
+  local r, err = rex.exec(argv, { cwd = task and task.dir, timeout = 600, env = { PATH = rex.exec.login_path(), REX_BLOCK = from or b.id } })
+  if r and r.ok then return true, (r.stdout:match("([^\n]+)%s*$")) or "done" end
+  return false, argv[1] .. ": " .. (err or r.stderr:match("([^\n]+)%s*$") or "exit " .. tostring(r.code))
+end
+
+local function changed(b, task, previous)
+  b:emit("changed", { slug = task.slug, state = task.state, previous = previous })
+  for _, h in ipairs(config.hooks) do
+    local argv = (not h.state or h.state == task.state) and fill_all(h.run, task, { previous = previous })
+    if argv then b:after(0, function()
+      local ok, note = run_command(argv, task, b)
+      if not ok then rex.log("error", "board: " .. note) end
+    end) end
+  end
+  for _, h in ipairs(board.hooks) do b:after(0, function() h(task, previous, b) end) end
+end
+
+-- `tabs` also asks which tabs are open. Only the timer does, before anything else: Rex saves the layout after each change
+-- and waits for a block that is in a call, so a session call late in a long one stops both for 10 s (1.1.0-preview.2).
+local alive = {}
+local function refresh(b, tabs)
+  if loading then return end
+  loading = true
+  local listed = tabs and rex.session.list_blocks{}
+  local r, err = rex.exec({ "sh", "-c", STAT, "sh", config.dir }, { timeout = 20 })
+  loading = false
+  if not (r and r.ok) then
+    problem = "can't read " .. config.dir .. ": " .. (err or r.stderr:match("[^\n]*") or "")
+    return redraw()
+  end
+  local files, tasks, slugs = {}, {}, {}
+  if listed then
+    alive, b.cache.terminal = {}, nil
+    for _, x in ipairs(listed.blocks) do
+      alive[x.block_id] = true
+      if x.creator_name == "com.superlogical.terminal" then b.cache.terminal = b.cache.terminal or x.block_id end
+    end
+  end
+  for time, slug, file in r.stdout:gmatch("(%d+) ([^\n/]+)/([^\n]+)") do
+    files[slug] = files[slug] or {}
+    files[slug][file] = tonumber(time)
+  end
+  for slug, times in pairs(files) do
+    if times["task.md"] and not times[".archived"] then
+      local t = load_task(slug, times, alive)
+      if board.decorate then board.decorate(t) end
+      tasks[#tasks + 1], slugs[slug] = t, t
+    end
+  end
+  table.sort(tasks, function(x, y)
+    if x.group ~= y.group then return x.group < y.group end
+    if x.at ~= y.at then return x.at > y.at end
+    return x.slug < y.slug
+  end)
+  board.tasks, by_slug, problem, loaded = tasks, slugs, nil, true
+  for _, t in ipairs(tasks) do
+    local before = known[t.slug]
+    known[t.slug] = t.state
+    if before and before ~= t.state then changed(b, t, before) end -- the first sight of a task is not a change
+  end
+  redraw()
+end
+board.refresh = refresh
+
+-- ---------- what can be done to a task: each returns ok, note ----------
+
+function board.new(b, text)
+  local title, body = text:match("^%s*([^\n]+)\n?(.*)$")
+  if not title then return false, "write a title first" end
+  if rex.text.width(title) > 80 then title, body = rex.text.truncate(title, 79):gsub("%s+%S*$", "") .. "…", text end -- all of it is kept below
+  local base = rex.text.truncate(title:lower():gsub("[^%w\128-\255]+", "-"):gsub("^-+", ""), 40):gsub("-+$", "")
+  if base == "" then base = "task" end
+  local slug, n = base, 1
+  while true do -- mkdir decides who gets the name
+    local r = rex.exec{ "mkdir", config.dir .. "/" .. slug }
+    if r and r.ok then break end
+    n = n + 1
+    if n > 50 then return false, "can't make a folder in " .. config.dir end
+    slug = base .. "-" .. n
+  end
+  write(config.dir .. "/" .. slug .. "/task.md", "# " .. title .. "\n" .. (body:match("%S") and "\n" .. body .. "\n" or ""))
+  refresh(b)
+  return true, "saved", slug
+end
+
+function board.go(b, task)
+  if not task.live then return false, "its tab isn't open in this session" end
+  local r, err = rex.session.focus_block{ block_id = task.run.block }
+  return r ~= nil, r and "" or err
+end
+
+function board.start(b, task)
+  if rex.time.monotonic() - b.cache.born < 1 then return false, "the board is still starting, try again in a second" end -- a new block's first save, as above
+  if task.live then return board.go(b, task) end
+  local name = task.task.worker or "default"
+  local argv = config.workers[name] and fill_all(config.workers[name], task)
+  if not argv then return false, "no worker `" .. name .. "` in the settings" end
+  local r, err = rex.session.new_window{ window_label = task.slug:sub(1, 100), focus = false, layout = { block = {
+    flavor = "com.superlogical.terminal.shell", label = task.slug:sub(1, 100),
+    options = { command = argv, cwd = (task.task.cwd or config.cwd or task.dir):gsub("^~", HOME) } } } }
+  if not r then return false, err end
+  alive[r.block_ids[1]] = true
+  write(task.dir .. "/run.json", rex.json.encode{ block = r.block_ids[1], window_id = r.window_id, worker = name, at = os.time() })
+  refresh(b)
+  return true, "started"
+end
+
+function board.send(b, task, text)
+  local inbox, n = task.dir .. "/inbox", 1
+  local r = rex.exec{ "sh", "-c", 'mkdir -p "$1" && ls "$1"', "sh", inbox }
+  if not (r and r.ok) then return false, "can't write to " .. inbox end
+  for x in r.stdout:gmatch("[^\n]+") do n = math.max(n, (tonumber(x:match("^(%d+)")) or 0) + 1) end
+  local file = ("%s/%03d-message.md"):format(inbox, n)
+  write(file, text .. "\n")
+  if not task.live then return true, "saved to its inbox; its tab isn't open, so it wasn't told" end
+  local ok, err = rex.block(task.run.block):input{ parts = { { paste = fill(config.message, task, { file = file }) }, { key = "enter" } } }
+  return ok ~= nil, ok and "sent" or "saved to its inbox, not typed: " .. tostring(err)
+end
+
+function board.archive(b, task)
+  write(task.dir .. "/.archived", "")
+  refresh(b)
+  return true, "archived: " .. task.title
+end
+
+if config.extend then require(config.extend)(board) end
+
+-- ---------- drawing ----------
+
+local FLAGS = { bold = "bold", dim = "dim", reverse = "reverse", italic = "italic", underline = "underline", strike = "strikethrough" }
+local style = setmetatable({}, { __index = function(t, k) -- "bold cyan", "bg:yellow fg:black", a link after "|"
+  local fields, words, link = {}, k:match("^([^|]*)|?(.*)$")
+  for word in words:gmatch("%S+") do
+    local ground, color = word:match("^([bf]g):(.+)$")
+    if FLAGS[word] then fields[FLAGS[word]] = true else fields[ground or "fg"] = color or word end
+  end
+  fields.link = link ~= "" and link or nil
+  t[k] = rex.tui.style(fields)
+  return t[k]
+end })
+
+local function fit(text, n)
+  if rex.text.width(text) <= n then return text end
+  return rex.text.truncate(text, math.max(n - 1, 0)) .. "…"
+end
+
+local function age(at)
+  local n = math.max(os.time() - (at or os.time()), 0)
+  if n < 3600 then return math.floor(n / 60) .. "m" end
+  if n < 86400 then return math.floor(n / 3600) .. "h" end
+  return math.floor(n / 86400) .. "d"
+end
+
+-- A line is { left = spans, right = spans, slug = … }.
+local function list_lines(b, w)
+  local lines, order, last, hidden = {}, {}, nil, 0
+  local function more()
+    if hidden > 0 then lines[#lines + 1] = { left = { style.dim("    " .. hidden .. " more  d") } } end
+    hidden = 0
+  end
+  local counts, seen = {}, 0
+  for _, t in ipairs(board.tasks) do counts[t.group] = (counts[t.group] or 0) + 1 end
+  local name = math.max(math.min(math.floor(w / 2), 50), 16)
+  for _, t in ipairs(board.tasks) do
+    local g = config.groups[t.group]
+    if t.group ~= last then
+      more()
+      lines[#lines + 1] = {}
+      lines[#lines + 1] = { left = { "  ", style.bold(g.title), style.dim("  " .. counts[t.group]) } }
+      last, seen = t.group, 0
+    end
+    seen = seen + 1
+    if g.show and seen > g.show and not b.state.unfold then
+      hidden = hidden + 1
+    else
+      local here = t.slug == b.state.at
+      local word = g.live and not t.live and "no tab" or t.badge or t.status.step or ""
+      order[#order + 1] = t.slug
+      lines[#lines + 1] = { slug = t.slug, right = { style.dim(age(t.at)) }, left = {
+        here and "▌ " or "  ", style[g.color or "dim"](g.glyph or "·"), " ",
+        here and style.bold(rex.text.pad(fit(t.title, name), name)) or rex.text.pad(fit(t.title, name), name),
+        style.dim("  " .. fit(word, math.max(w - name - 12, 0))) } }
+    end
+  end
+  more()
+  if #board.tasks == 0 then lines = { {}, { left = loaded and { "  No tasks yet. ", style.dim("n writes one.") } or { style.dim("  Loading…") } } } end
+  return lines, order
+end
+
+-- A folder's Markdown for the page. `page` collects what its number keys do, and what couldn't be drawn; its
+-- `show(path, width)` gives a picture's or a video's rows, a note for its button, and why it can't be drawn.
+local function render(text, dir, w, open, page, choice, key)
+  local function number(item)
+    page.numbers[#page.numbers + 1] = item
+    return #page.numbers <= 9 and #page.numbers or nil
+  end
+  return markdown.render(text, { width = w, folds = config.folds, open = open, key = key,
+    warn = function(x) page.warnings[#page.warnings + 1] = x end,
+    choice = choice and function(question, option)
+      local item = { question = question, option = option:gsub("%s*%([^)]*[Rr]ecommended[^)]*%)", "") }
+      return number(item), choice(item)
+    end,
+    link = function(url)
+      if url:find("^%a[%w+.-]*:") or url:find("^#") then return url end
+      local path = url:gsub("#.*$", ""):gsub("^~", HOME)
+      if path:sub(1, 1) ~= "/" then path = dir .. "/" .. path end
+      local f = io.open(path)
+      if not f then
+        page.warnings[#page.warnings + 1] = "no file " .. url
+        return nil
+      end
+      f:close()
+      for i, x in ipairs(page.numbers) do if x.file == path then return "file://" .. path, i <= 9 and i or nil end end
+      return "file://" .. path, number{ file = path }
+    end,
+    picture = function(link, caption, width)
+      local path, n = link:match("^file://(.+)$"), nil
+      for i, x in ipairs(page.numbers) do if x.file == path then n = i end end
+      if not n then return end -- on the web
+      page.numbers[n].caption = caption
+      local rows, note, why = page.show(path, width)
+      if why then page.warnings[#page.warnings + 1] = "can't draw " .. path:match("[^/]+$") .. ": " .. why end
+      local out = {}
+      for i, x in ipairs(rows or {}) do
+        out[i] = x
+        x.skip = true
+      end
+      local button = "bg:bright_black fg:bright_white"
+      out[#out + 1] = { app = 12, -- the column where its second button starts
+        { n <= 9 and n .. " " or "  ", "bold" }, { picture.is_video(path) and " ▶ Play " or " ▣ View ", button },
+        { "  o ", "bold" }, { " ⧉  Open in app ", button }, { note and "  " .. note or "", "dim" } }
+      for _, x in ipairs(out) do x.number, x.caption = n, "▣ " .. caption end
+      return out
+    end })
+end
+
+-- ---------- pictures ----------
+
+local function fit_picture(b, path, width)
+  if config.picture <= 0 then return end
+  return picture.fit(path, width, math.max(math.min(math.floor((b.cache.height or 40) * 0.6), config.picture), 3))
+end
+
+-- For a page as text: the room a picture takes, once it is sure that it can be drawn.
+local function describe(b)
+  return function(path, width)
+    local stamp, x, small = picture.stamps{ path }[path], nil, nil
+    local file, length, why = picture.still(path, stamp)
+    if file then x, why = fit_picture(b, file, width) end
+    if x then small, why = picture.scale(x, stamp) end
+    return small and { { { ("  drawn here in %d×%d cells"):format(x.columns, x.rows), "dim" } } }, picture.note(path, length), why
+  end
+end
+
+-- For the page on screen, where nothing can wait: what is loaded, else room for it.
+local function show(b, page)
+  return function(path, width)
+    if config.picture <= 0 then return nil, picture.note(path) end
+    local have, rows = (b.cache.pictures or {})[path], {}
+    local file = have and have.file or not picture.is_video(path) and path
+    local x = file and fit_picture(b, file, width)
+    page.pictures[#page.pictures + 1] = { path = path, fit = x }
+    if have and have.why or file and not x then return nil, picture.note(path) end
+    local drawn = x and have and have.drawn[x.columns .. "x" .. x.rows]
+    page.waits = page.waits or not drawn
+    for i = 1, x and not drawn and x.rows or 0 do rows[i] = { { " ", "" } } end
+    return drawn or rows, picture.note(path, have and have.length)
+  end
+end
+
+-- What the page shows and the block doesn't have yet, or whose file changed.
+local function load_pictures(b)
+  local page, new = b.state.page and b.cache.page, false
+  if not page or #page.pictures == 0 or b.cache.loading then return end
+  b.cache.loading = true
+  local paths, old, now = {}, b.cache.pictures or {}, {}
+  for i, x in ipairs(page.pictures) do paths[i] = x.path end
+  local stamps = picture.stamps(paths)
+  for _, x in ipairs(page.pictures) do
+    local stamp, was, have = stamps[x.path], old[x.path], now[x.path]
+    local gone = was and was.file and was.file ~= x.path and not picture.fit(was.file, 1, 1) -- a still, cleaned out of the cache
+    if gone or was and was.stamp ~= stamp then was = nil end
+    if not have then
+      have = { stamp = stamp, drawn = {} }
+      if was then have.file, have.length, have.why = was.file, was.length, was.why
+      else
+        have.file, have.length, have.why = picture.still(x.path, stamp)
+        new = true
+      end
+      now[x.path] = have
+    end
+    local size = x.fit and x.fit.path == have.file and x.fit.columns .. "x" .. x.fit.rows
+    if size and not have.why and not have.drawn[size] then
+      have.drawn[size] = was and was.drawn[size]
+      if not have.drawn[size] then
+        local small, why = picture.scale(x.fit, stamp)
+        have.drawn[size] = small and picture.draw(x.fit, small, picture.is_video(x.path))
+        have.why, new = not have.drawn[size] and (why or "it can't be read") or nil, true
+      end
+    end
+  end
+  b.cache.pictures, b.cache.loading = now, nil
+  if new then
+    b.cache.page_key = nil
+    b:redraw()
+  end
+end
+
+local function steps_of(text) -- the task's points from status.md, without their proofs
+  local out = {}
+  for box, step in text:gmatch("%f[^%z\n]%s*[-*] (%[[ xX]%]) ([^\n]+)") do
+    out[#out + 1] = "- " .. box .. " " .. step:gsub("%s*%(Proof.*$", ""):gsub("^(%**)%d+%.%s+", "%1"):gsub("%*%*", "")
+  end
+  return table.concat(out, "\n")
+end
+
+local function page_lines(t, w, open, choice, page)
+  local g = config.groups[t.group]
+  local color = g.color or "dim"
+  local lines = { {} }
+  page.numbers, page.warnings = {}, {}
+  for _, r in ipairs(markdown.wrap({ { t.title, "bold" } }, w)) do lines[#lines + 1] = { row = r } end
+  local head = { { " " .. t.state .. " ", "reverse " .. color } }
+  if t.steps > 0 then
+    local size = math.min(t.steps, 20)
+    local full = math.floor(t.ticked / t.steps * size)
+    head[#head + 1] = { "  " .. ("▰"):rep(full), "green" }
+    head[#head + 1] = { ("▱"):rep(size - full), "dim" }
+    head[#head + 1] = { " " .. t.ticked .. "/" .. t.steps, "" }
+  end
+  head[#head + 1] = { "  " .. age(t.at), "dim" }
+  lines[#lines + 1] = { row = head }
+  local shown = false
+  for _, part in ipairs(config.page) do
+    local _, text = front((not part.states or has(part.states, t.state)) and part.file and read(t.dir .. "/" .. part.file) or "")
+    if part.step then text = t.status.step or "" end
+    if part.file == "task.md" then text = text:gsub("^%s*#%s+[^\n]*\n?", "", 1) end -- its title is above already
+    if part.steps then text = steps_of(text) end
+    if part.file == "result.md" then
+      local _, words = text:gsub("```.-```", ""):gsub("[^%s|]+", "")
+      local minutes = math.ceil(words / 180)
+      if minutes > config.minutes then
+        page.warnings[#page.warnings + 1] = ("result.md takes about %d min to read, the limit is %d: move evidence to notes/"):format(minutes, config.minutes)
+      end
+    end
+    if text:match("%S") then
+      local fold = not open(part.title, not (part.fold and shown))
+      lines[#lines + 1] = {}
+      if fold then
+        lines[#lines + 1] = { fold = part.title, folded = true, row = { { "▸ ", "dim" }, { part.title, part.color or "cyan" } } }
+      else
+        lines[#lines + 1] = { anchor = true, fold = part.title, row = { { "▾━ ", part.color or "cyan" }, { part.title .. " ", "bold " .. (part.color or "cyan") },
+          { ("━"):rep(math.max(w - rex.text.width(part.title) - 4, 0)), "dim" } } }
+        for _, r in ipairs(render(text, t.dir, w, open, page, part.file == "questions.md" and choice, part.title)) do
+          lines[#lines + 1] = { row = r, anchor = r.heading, number = r.number, fold = r.fold, folded = r.folded, caption = r.caption, skip = r.skip, app = r.app }
+        end
+        shown = shown or not (part.steps or part.step)
+      end
+    end
+  end
+  page.lines = lines
+  return page
+end
+
+local function is_open(b, t, key, default)
+  local own = ((b.state.folds or {})[t.slug] or {})[key]
+  if own ~= nil then return own end
+  return b.state.open or default
+end
+
+local function toggle(b, t, key, open)
+  local folds = b.state.folds or {}
+  folds[t.slug] = folds[t.slug] or {}
+  folds[t.slug][key] = not open
+  b.state.folds = folds
+end
+
+local function page_of(b, t, w) -- drawn again only when its files, the width or the folds change
+  local pick, sent = b.cache.pick, (b.state.sent or {})[t.slug] or {}
+  local key = table.concat({ t.slug, t.stamp, w, tostring(b.state.open), rex.json.encode((b.state.folds or {})[t.slug] or {}), age(t.at), pick and pick.question .. pick.option or "", rex.json.encode(sent), b.cache.height }, "|")
+  if b.cache.page_key ~= key then
+    b.cache.page_key = key
+    local page = { pictures = {} }
+    page.show = show(b, page)
+    b.cache.page = page_lines(t, w, function(key, default) return is_open(b, t, key, default) end, function(x)
+      if pick and pick.question == x.question and pick.option == x.option then return "picked" end
+      return sent[x.question] == x.option and "sent" or nil
+    end, page)
+    if page.waits then b:after(0, function() load_pictures(b) end) end
+  end
+  return b.cache.page
+end
+
+local function own_keys(t) -- the settings' and the extension's keys that apply to this task
+  local out = {}
+  for _, k in ipairs(config.keys) do
+    local argv = k.open and fill_all({ "rex", "open", k.open }, t) or k.run and fill_all(k.run, t)
+    if argv then out[#out + 1] = { key = k.key, title = k.title, run = function(b) return run_command(argv, t, b) end } end
+  end
+  for _, k in ipairs(board.keys) do
+    if not k.when or k.when(t) then out[#out + 1] = { key = k.key, title = k.title, run = function(b) return k.run(b, t) end } end
+  end
+  return out
+end
+
+local function other_choice(b, line) -- a numbered line that isn't the answer already picked or sent
+  local x, pick = line.number and b.cache.page.numbers[line.number], b.cache.pick
+  if x and x.question and ((b.state.sent or {})[b.state.at] or {})[x.question] == x.option then return false end
+  return x and not (pick and pick.question == x.question and pick.option == x.option)
+end
+
+local function hints(b, t)
+  local c = b.cache.composer
+  if c then return { { "enter", c.action }, { "esc", "cancel" } } end
+  local out = b.state.page and { { "esc", "back" }, { "tab", "next" }, { "d", b.state.open and "fold details" or "unfold all" }, { "c", "copy" } }
+    or { { "enter", "open" }, { "n", "new" } }
+  local here = b.state.page and b.cache.page and b.cache.page.lines[b.cache.focus or 0] or {}
+  if b.state.page and b.cache.pick and not other_choice(b, here) then return { { "enter", "send: " .. b.cache.pick.option }, { "esc", "cancel" } } end
+  if b.state.page and b.cache.page then
+    local function what(x) return x.question and "choose" or x.caption and "view" or "open file" end
+    if other_choice(b, here) then
+      table.insert(out, 1, { "enter", what(b.cache.page.numbers[here.number]) })
+      if here.app then table.insert(out, 2, { "o", "open in its app" }) end
+    elseif here.fold then table.insert(out, 1, { "enter", here.folded and "unfold" or "fold" }) end
+    local first, last = {}, {}
+    for i, x in ipairs(b.cache.page.numbers) do
+      if i <= 9 then first[what(x)], last[what(x)] = first[what(x)] or i, i end
+    end
+    for _, k in ipairs{ "choose", "view", "open file" } do
+      if first[k] then
+        table.insert(out, k == "choose" and 1 or #out + 1, { first[k] == last[k] and tostring(first[k]) or first[k] .. "-" .. last[k], k })
+      end
+    end
+  end
+  if t then
+    out[#out + 1] = t.live and { "t", "its tab" } or { "s", "start" }
+    out[#out + 1] = { "a", "write to it" }
+    for _, k in ipairs(own_keys(t)) do out[#out + 1] = { k.key, k.title } end
+    out[#out + 1] = { "x", "archive" }
+  end
+  return out
+end
+
+-- ---------- selecting text ----------
+
+local function ordered(s) -- a selection's ends, the upper one first
+  local a, z = s.from, s.to
+  if a.line > z.line or a.line == z.line and a.col > z.col then a, z = z, a end
+  return a, z
+end
+
+local function text_of(line, w)
+  local left, right = {}, {}
+  for i, x in ipairs(line.row or {}) do left[i] = x[1] end
+  for i, x in ipairs(line.left or {}) do left[i] = tostring(x) end
+  for i, x in ipairs(line.right or {}) do right[i] = tostring(x) end
+  left, right = table.concat(left), table.concat(right)
+  return right == "" and left or rex.text.pad(left, w - rex.text.width(right)) .. right
+end
+
+local function cells(text, from, to) -- what stands in these columns
+  local out, at = {}, 0
+  for c in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    if at >= from and at <= to then out[#out + 1] = c end
+    at = at + rex.text.width(c)
+  end
+  return (table.concat(out):gsub("%s+$", ""))
+end
+
+local function selected(b)
+  local s, out = b.cache.sel, {}
+  local first, last = ordered(s)
+  for i = first.line, last.line do
+    local line = (s.page and b.cache.lines or b.cache.screen)[i]
+    if line and line.caption then out[#out + 1] = i == first.line and line.caption or nil -- a picture is copied as its caption
+    else out[#out + 1] = line and cells(text_of(line, b.cache.geo.w), i == first.line and first.col or 0, i == last.line and last.col or 1e9) or "" end
+  end
+  return table.concat(out, "\n")
+end
+
+local function copy(b, text)
+  if not text:find("%S") then return end
+  b:copy(text)
+  b.cache.note, b.cache.bad = "copied " .. #text:gsub("[\128-\191]", "") .. " characters", false
+end
+
+local function draw(b, f)
+  local margin = math.floor((f.width - 2 - config.width) / 2)
+  if margin > 0 then
+    f = select(2, f:cut_left(margin))
+    f = f:cut_right(margin) -- both give the left piece first
+  end
+  local w, st = f.width - 2, b.state -- a column on the left for the mark, one on the right free
+  f = f:cut_right(1)
+  b.cache.height = f.height
+  local function put(row, line)
+    if line.row then
+      line.left = {}
+      for i, x in ipairs(line.row) do line.left[i] = x[4] or (x[2] ~= "" or x[3]) and style[x[2] .. (x[3] and "|" .. x[3] or "")](x[1]) or x[1] end
+      line.row = nil
+    end
+    b.cache.screen[row] = line
+    if line.left and #line.left > 0 then f:print(2, row, unpack(line.left)) end
+    if line.right then f:print_right(row, unpack(line.right)) end
+  end
+  local t = by_slug[st.at or ""]
+  b.cache.screen = {}
+  put(1, { left = { style.bold(fit(config.title .. (st.page and t and " / " .. t.slug or ""), w - 8)) },
+    right = { style.dim(os.date("%H:%M")) } })
+  put(2, { left = { style.dim(("─"):rep(w)) } })
+  if problem then put(3, { left = { style.red(fit(problem, w)) } }) end
+
+  local box, c = {}, b.cache.composer
+  if c then -- grows with the text up to the middle of the screen, then scrolls
+    local text, above, below = composer.view(c, w - 3, math.max(math.floor(f.height / 2) - 4, 1))
+    local hidden = (above > 0 and "↑ " .. above .. " " or "") .. (below > 0 and "↓ " .. below or "")
+    box = { {}, { left = { style.dim(("─"):rep(w)) } }, { left = { style.dim(fit(c.title, w - 12)) }, right = { style.dim(hidden) } } }
+    for i, x in ipairs(text) do
+      box[#box + 1] = { left = { i + above == 1 and "› " or "  ", x[1], x[2] and style.reverse(x[2]) or "", x[3] or "" } }
+    end
+  end
+
+  local head = problem and 3 or 2
+  local rows = math.max(f.height - head - #box - 1, 1)
+  local lines
+  if st.page and t then
+    lines = page_of(b, t, w).lines
+    b.cache.rows = rows
+    b.cache.top = math.max(math.min(b.cache.top or 0, #lines - rows), 0)
+  else
+    lines = list_lines(b, w)
+    for i, l in ipairs(lines) do
+      if l.slug and l.slug == st.at then b.cache.top = math.max(math.min(b.cache.top or 0, i - 3), i - rows, 0) end
+    end
+    b.cache.top = math.max(math.min(b.cache.top or 0, #lines - rows), 0)
+  end
+  b.cache.hits = {} -- what a click on a row does: a page's number, a list's task
+  for i = 1, rows do
+    local l = lines[b.cache.top + i]
+    if l then
+      put(head + i, l)
+      if st.page and b.cache.focus == b.cache.top + i then f:print(1, head + i, style.yellow("▌")) end
+      b.cache.hits[head + i] = not c and (l.number or l.slug or l.fold and l) or nil
+    end
+  end
+  if st.page and b.cache.pick and not c then b.cache.hits[f.height] = "send" end
+  for i, l in ipairs(box) do put(head + rows + i, l) end
+
+  local foot = {}
+  if b.cache.note then
+    foot = { style[b.cache.bad and "red" or "green"](fit(b.cache.note, w)) }
+  else
+    local used = 0
+    for _, h in ipairs(hints(b, t)) do
+      used = used + rex.text.width(h[1] .. h[2]) + 4
+      if used > w then break end
+      foot[#foot + 1], foot[#foot + 2] = h[1] .. " ", style.dim(h[2] .. "   ")
+    end
+  end
+  put(f.height, { left = foot })
+  b.cache.lines, b.cache.geo = lines, { left = math.max(margin, 0) + 2, head = head, rows = rows, w = w, text = head + rows + 3 }
+
+  local s = b.cache.sel
+  if s and s.to then
+    local first, last = ordered(s)
+    for i = first.line, last.line do
+      local row = s.page and i - b.cache.top + head or i
+      if not s.page or row > head and row <= head + rows then
+        local from, to = i == first.line and first.col or 0, i == last.line and last.col or w - 1
+        local strip = select(2, f:cut_top(row - 1)):cut_top(1)
+        select(2, strip:cut_left(from + 1)):cut_left(to - from + 1):apply(style.reverse)
+      end
+    end
+  end
+end
+
+-- ---------- keys ----------
+
+local function act(b, fn, ...) -- runs one of the functions above, its note in the footer; Rex calls can't sit in pcall
+  local ok, note = fn(b, ...)
+  b.cache.note, b.cache.bad = note ~= "" and note or nil, not ok
+  b:redraw()
+  return ok
+end
+
+local function compose(b, title, action, send)
+  b.cache.composer = composer.new(title, action, send)
+end
+
+local function composer_key(b, e)
+  local c = b.cache.composer
+  if e.key == "enter" then
+    if not c.text:match("%S") or c.busy then return end
+    c.busy = true
+    local ok = act(b, c.send, (c.text:match("^%s*(.-)%s*$")))
+    c.busy = false
+    if ok then b.cache.composer = nil end -- a failed send keeps the words
+  elseif e.key == "escape" or e.key == "esc" then b.cache.composer = nil
+  else composer.key(c, e) end
+end
+local ALIAS = { j = "down", k = "up", escape = "esc", right = "enter", left = "esc", space = "pagedown", page_down = "pagedown", page_up = "pageup" }
+
+local function move(b, by)
+  if b.state.page then
+    local page, top, rows = b.cache.page, b.cache.top or 0, b.cache.rows or 1
+    if not page then return end
+    local step, at, best = by > 0 and 1 or -1, b.cache.focus, nil
+    if not at or at <= top or at > top + rows then at = by > 0 and top or math.min(top + rows, #page.lines) + 1 by = step end -- none in sight: from the edge
+    for i = at + step, by > 0 and #page.lines or 1, step do
+      local row = page.lines[i].row or page.lines[i].left -- `left` once it was drawn
+      if row and #row > 0 and not page.lines[i].skip then best = i end
+      if best and (i - at) * step >= by * step then break end
+    end
+    if not best then b.cache.top = by > 0 and #page.lines or 0 return end
+    b.cache.focus = best
+    local first = best -- a picture's button brings the picture and its caption along
+    while page.lines[first - 1] and page.lines[first - 1].skip do first = first - 1 end
+    if first <= top + 1 then b.cache.top = math.max(first - 3, 0) elseif best > top + rows - 1 then b.cache.top = best - rows + 2 end
+    return
+  end
+  local _, order = list_lines(b, 80)
+  local at = by > 0 and 0 or #order + 1
+  for i, slug in ipairs(order) do if slug == b.state.at then at = i end end
+  b.state.at = order[math.max(math.min(at + by, #order), 1)]
+end
+
+-- The page's pictures and videos in full, from this one on, in a layer over the window. It goes away with its program.
+local VIEWER = "board-viewer"
+local function view(b, x)
+  if rex.time.monotonic() - b.cache.born < 1 then return false, "the board is still starting, try again in a second" end -- as in board.start
+  local argv, at, have = { "perl", HERE .. "/view.pl", "" }, 0, b.cache.pictures or {}
+  for _, y in ipairs(b.cache.page.numbers) do
+    if y.caption then
+      at = at + 1
+      if y == x then argv[3] = tostring(at) end
+      local still = have[y.file] and have[y.file].file
+      for _, a in ipairs{ y.file, y.caption, still ~= y.file and still or "" } do argv[#argv + 1] = a end
+    end
+  end
+  local r, err = rex.session.new_layer{ bounds = { 0, 0, 1, 1 }, focus = true, layout = { block = {
+    flavor = "com.superlogical.terminal.shell", label = VIEWER, options = { command = argv } } } }
+  return r ~= nil, r and "" or err
+end
+
+local function open_file(b, t, path)
+  local argv = { "sh", HERE .. "/open.sh", path, b.id }
+  local through = t.live and t.run.block or b.cache.terminal
+  local ok, note = run_command(argv, t, b, through)
+  if ok or through or note:find("no app") then return ok, note:gsub("^sh: ", "") end
+  local r, err = rex.session.new_window{ window_label = "open " .. path:match("[^/]+$"):sub(1, 80), focus = false, layout = { block = {
+    flavor = "com.superlogical.terminal.shell", options = { command = argv } } } } -- no terminal in this session: one for as long as it takes
+  return r ~= nil, r and "opening it through a new tab" or err
+end
+
+local function send_pick(b, t)
+  local x = b.cache.pick
+  b.cache.pick = nil -- first, so a second enter can't send it twice
+  if act(b, board.send, t, 'Answer to "' .. x.question .. '": ' .. x.option) then
+    local sent = b.state.sent or {}
+    sent[t.slug] = sent[t.slug] or {}
+    sent[t.slug][x.question] = x.option
+    b.state.sent = sent
+  else
+    b.cache.pick = x
+  end
+end
+
+local function use_number(b, t, n, app) -- picks an answer (enter sends it), views a picture or a video, or opens a file in its app
+  local x = b.cache.page and b.cache.page.numbers[n]
+  if not x then return end
+  for i, l in ipairs(b.cache.page.lines) do if l.number == n and not l.skip then b.cache.focus = i break end end
+  if x.caption and not app then return act(b, view, x) end
+  if x.file then
+    b.cache.note, b.cache.bad = "opening " .. x.file:match("[^/]+$") .. " …", false
+    b:redraw()
+    return act(b, open_file, t, x.file)
+  end
+  b.cache.pick = x
+end
+
+local function board_key(b, e)
+  local key, t, st = ALIAS[e.key] or e.key, by_slug[b.state.at or ""], b.state
+  b.cache.sel = nil
+  local sure = b.cache.sure
+  b.cache.sure = nil
+  if key == "down" then move(b, 1)
+  elseif key == "up" then move(b, -1)
+  elseif key == "pagedown" then move(b, 10)
+  elseif key == "pageup" then move(b, -10)
+  elseif key == "esc" then if b.cache.pick then b.cache.pick = nil else st.page, b.cache.top = nil, 0 end
+  elseif key == "d" then
+    if st.page then st.open, st.folds, b.cache.focus = not st.open, nil, nil else st.unfold = not st.unfold end
+  elseif key == "tab" and st.page and b.cache.page then
+    local at, first, top, rows = nil, nil, b.cache.top or 0, b.cache.rows or 1
+    local from = b.cache.focus or top
+    if from < top or from > top + rows then from = top end -- scrolled away from it
+    for i, l in ipairs(b.cache.page.lines) do
+      if l.anchor or l.fold then
+        first = first or i
+        if i > from then at = at or i end
+      end
+    end
+    at = at or first or 1
+    b.cache.focus = at
+    if at <= top or at > top + rows - 3 then b.cache.top = math.max(at - 2, 0) end
+  elseif key == "n" and not st.page then compose(b, "New task", "save", board.new)
+  elseif not t then return
+  elseif key == "c" and st.page then
+    local out = {}
+    for _, l in ipairs(b.cache.lines) do if not l.caption then out[#out + 1] = text_of(l, b.cache.geo.w) end end
+    copy(b, table.concat(out, "\n"))
+  elseif key == "enter" then
+    if not st.page then st.page, b.cache.top, b.cache.pick, b.cache.focus = true, 0, nil, nil
+    elseif b.cache.page then
+      local l = b.cache.page.lines[b.cache.focus or 0] or {}
+      if other_choice(b, l) then use_number(b, t, l.number)
+      elseif b.cache.pick then send_pick(b, t)
+      elseif l.fold then toggle(b, t, l.fold, not l.folded) end
+    end
+  elseif st.page and key:find("^[1-9]$") then use_number(b, t, tonumber(key))
+  elseif key == "o" and st.page and b.cache.page and (b.cache.page.lines[b.cache.focus or 0] or {}).app then
+    use_number(b, t, b.cache.page.lines[b.cache.focus].number, true)
+  elseif key == "s" then
+    if t.state ~= "todo" and not t.live and sure ~= "s" .. t.slug then
+      b.cache.sure, b.cache.note, b.cache.bad = "s" .. t.slug, "s again to start a new worker on it", false
+      return
+    end
+    act(b, board.start, t)
+  elseif key == "t" then act(b, board.go, t)
+  elseif key == "a" then compose(b, "To " .. t.title, "send", function(_, text) return board.send(b, t, text) end)
+  elseif key == "x" then
+    if sure ~= t.slug then b.cache.sure, b.cache.note, b.cache.bad = t.slug, "x again to archive", false return end
+    st.page = nil
+    act(b, board.archive, t)
+  else
+    for _, k in ipairs(own_keys(t)) do if k.key == key then act(b, k.run) end end
+  end
+end
+
+-- ---------- the block ----------
+
+local function task_method(description, args, fn)
+  args.slug = "string"
+  return { description = description, args = args, run = function(b, a)
+    if not loaded then refresh(b) end
+    local t = by_slug[a.slug] or error("no task " .. a.slug, 0)
+    local ok, note = fn(b, t, a)
+    if not ok then error(note, 0) end
+    b:redraw()
+    return { note = note }
+  end }
+end
+
+rex.block_type{
+  name = "board." .. (config.id or "main") .. ".tasks",
+  title = config.title,
+  description = "Tasks in " .. config.dir,
+  events = { changed = { slug = "string", state = "string", previous = "string" } },
+
+  create = function(b)
+    blocks[b], b.cache.born = true, rex.time.monotonic()
+    b:set_title(config.title)
+    b:after(0, function() refresh(b, true) end)
+    b:after(1, function() -- a viewer open when Rex stopped comes back as an empty shell over the board
+      for _, x in ipairs((rex.session.list_blocks{} or {}).blocks or {}) do
+        if x.label == VIEWER then rex.session.close_layer{ layer_id = x.layer_id } end
+      end
+    end)
+    b:every(config.every, function()
+      refresh(b, true)
+      b:after(0, function() load_pictures(b) end)
+    end)
+  end,
+  close = function(b) blocks[b] = nil end,
+  draw = draw,
+  key = function(b, e)
+    b.cache.note = nil
+    if b.cache.composer then composer_key(b, e) else board_key(b, e) end
+    b:redraw()
+  end,
+  on = { paste = function(b, e)
+    local c = b.cache.composer
+    if c then composer.insert(c, (e.text:gsub("\r\n?", "\n"))) end
+    b:redraw()
+  end,
+  mouse = function(b, e) -- a click acts when the button comes up; moving with it down selects and copies
+    local g, s = b.cache.geo, b.cache.sel
+    if not g then return end
+    local inside = e.y > g.head and e.y <= g.head + g.rows
+    if e.kind == "wheel" then
+      b.cache.top = math.max((b.cache.top or 0) + 3 * (e.dy or 0), 0)
+    elseif e.button ~= "left" then return
+    elseif e.kind == "press" then
+      b.cache.sel = { page = inside, from = { line = inside and e.y - g.head + b.cache.top or e.y, col = math.max(e.x - g.left, 0) } }
+      b.cache.note = nil
+    elseif e.kind == "move" and s then
+      local y = e.y
+      if s.page then
+        if y <= g.head then b.cache.top = math.max(b.cache.top - 1, 0) elseif y > g.head + g.rows then b.cache.top = b.cache.top + 1 end
+        y = math.max(math.min(y, g.head + g.rows), g.head + 1) - g.head + b.cache.top
+        y = math.max(math.min(y, #b.cache.lines), 1)
+      end
+      s.to = { line = y, col = math.max(math.min(e.x - g.left, g.w - 1), 0) }
+    elseif e.kind == "release" and s and s.to then copy(b, selected(b))
+    elseif e.kind == "release" and s then
+      b.cache.sel = nil
+      local hit, t = not b.cache.composer and (b.cache.hits or {})[e.y], by_slug[b.state.at or ""]
+      if b.cache.composer then
+        if e.y > g.text then composer.click(b.cache.composer, e.y - g.text, e.x - g.left - 2) end
+      elseif hit == "send" then send_pick(b, t)
+      elseif type(hit) == "number" then
+        local app = b.cache.page.lines[b.cache.top + e.y - g.head].app
+        use_number(b, t, hit, app and e.x - g.left >= app)
+      elseif type(hit) == "table" then
+        toggle(b, t, hit.fold, not hit.folded)
+        b.cache.focus = b.cache.top + e.y - g.head
+      elseif hit then b.state.at, b.state.page, b.cache.top, b.cache.pick, b.cache.focus = hit, true, 0, nil, nil end
+    else return end
+    b:redraw()
+  end },
+
+  methods = {
+    tasks = { description = "Every task on the board", run = function()
+      local out = {}
+      for i, t in ipairs(board.tasks) do
+        out[i] = { slug = t.slug, title = t.title, state = t.state, group = config.groups[t.group].title, step = t.status.step,
+          dir = t.dir, block = t.run.block, live = t.live, at = t.at }
+      end
+      return { tasks = rex.json.array(out), problem = problem }
+    end },
+    guide = { description = "How to write result.md and questions.md for the page", run = function()
+      return { path = config.guide, text = read(config.guide) }
+    end },
+    preview = { description = "Markdown as the page would show it, and what it can't draw", args = { text = "string", width = "integer?" },
+      run = function(b, a)
+        local page = { numbers = {}, warnings = {}, show = describe(b) }
+        local rows = render(a.text, config.dir, a.width or 100, nil, page)
+        return { page = markdown.plain(rows), warnings = rex.json.array(page.warnings) }
+      end },
+    refresh = { description = "Read the folder now", run = function(b) refresh(b) return {} end },
+    new = { description = "Add a task; the first line is its title", args = { text = "string" }, run = function(b, a)
+      local ok, note, slug = board.new(b, a.text)
+      if not ok then error(note, 0) end
+      return { slug = slug }
+    end },
+    open = task_method("Show a task's page", {}, function(b, t)
+      b.state.at, b.state.page, b.cache.top, b.cache.pick, b.cache.focus = t.slug, true, 0, nil, nil
+      return true
+    end),
+    page = { description = "A task's page as text, and what it can't draw", args = { slug = "string", width = "integer?" }, run = function(b, a)
+      local t = by_slug[a.slug] or error("no task " .. a.slug, 0)
+      local p, rows = page_lines(t, a.width or 100, function(_, default) return default end, function() end, { show = describe(b) }), {}
+      for i, l in ipairs(p.lines) do rows[i] = l.row or {} end
+      return { page = markdown.plain(rows), warnings = rex.json.array(p.warnings) }
+    end },
+    start = task_method("Start its worker in a new tab", {}, board.start),
+    send = task_method("Write to its inbox and tell its worker", { text = "string" }, function(b, t, a) return board.send(b, t, a.text) end),
+    archive = task_method("Take it off the board", {}, board.archive),
+  },
+}
