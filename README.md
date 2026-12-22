@@ -3,6 +3,9 @@
 **A task board for your coding agents, inside [Rex](https://www.superlogical.com/rex).** Hand out work, see who needs you, answer with one
 key, and read results as pages with tables, diagrams and pictures instead of walls of text.
 
+> [!WARNING]
+> **Work in progress.** Settings, methods and the task files may still change without notice.
+
 ![The board: what needs you, what is in progress, what is done](docs/list.png)
 
 - **Any agent.** A worker is a command in a Rex tab: Claude Code, Codex, a script.
