@@ -7,7 +7,7 @@ if grep -nEi 'claude|codex|gemini|antigravity|openai|anthropic' *.lua | grep -vE
   echo "FAIL the board names an agent outside its default settings (AGENTS.md)"; exit 1
 fi
 if [ $# = 0 ]; then # all parts at once, each with a server of its own
-  failed=0; for part in board tabs pictures; do ./test.sh $part & parts="${parts:-} $!"; done
+  failed=0; for part in board tabs pictures settings choices changes; do ./test.sh $part & parts="${parts:-} $!"; done
   for p in $parts; do wait $p || failed=1; done; exit $failed
 fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/rex-board.XXXXXX"); dir=$(cd "$dir" && pwd -P)
@@ -76,7 +76,7 @@ once() { # check a call that must not be repeated
   if grep -qE -- "$want" <<< "$out"; then echo "ok   $name"; else echo "FAIL $name: no /$want/ in: $out"; fails=$((fails + 1)); fi
 }
 finish() {
-  [ $fails -ge 4 ] || check "no plugin errors" "^0$" sh -c "grep -E 'level=(ERROR|WARN)' $dir/log | grep -vcE 'no (task (nope|tab:)|block nowhere)'; true"
+  [ $fails -ge 4 ] || check "no plugin errors" "^0$" sh -c "grep -E 'level=(ERROR|WARN)' $dir/log | grep -vcE 'no (task (nope|tab:)|block nowhere)|settings.json'; true"
   [ -n "${KEEP:-}" ] && screen
   [ $fails = 0 ] || { grep 'plugin=board' "$dir/log" | grep -v ' INFO  plugin' | cut -c1-400 | tail; echo "$1: $fails failed"; exit 1; }
   echo "$1: all passed"; exit
@@ -211,6 +211,95 @@ m open '{"slug":"tab:Recap"}' > /dev/null
 key 2 up a; check "outside a question it asks for one" "go to a question first" screen
 }
 
+# The board's own tab, in three parts: values that are typed, those that are chosen, and what else changes them.
+own=$dir/tasks/.settings.json; kept() { cat "$own" 2>&1; }; page() { m page '{"slug":"tab:Settings"}' | sed 's/\\n/\
+/g'; }
+restart() { r api call server.plugin_restart "{\"name\":\"${1:-board}\"}" > /dev/null; }
+at() { screen | grep '▌'; }; to() { click "$(row "^.[ ▸▾]* $1 ")"; } # a click on a setting
+put() { r send -s "$s" -b "$B" "$1"; key enter; } # words, and enter; over 60 letters `send` cuts off
+paste() { r api call -s "$s" block.event "{\"block_id\":\"$B\",\"event\":{\"type\":\"paste\",\"payload\":{\"text\":\"$1\"}}}" > /dev/null; }
+press() { r send -s "$s" -b "$B" $'\e[<0;'"$1;$2"$'M\e[<0;'"$1;$2"'m'; sleep 0.2; }
+show() { mkdir "$dir/tasks/mine"; echo "# Mine" > "$dir/tasks/mine/task.md"; m resize '{"columns":100,"rows":45}' > /dev/null; check "the task is there" "Mine" screen; key down; }
+settings() {
+show; check "it is in the header" "Plain +Settings" screen
+key tab tab tab; check "tab goes round the other tabs as before" "▌ .*Mine" at
+key ,; check "a key opens it, at the first setting" "▌▸ lead +nobody yet +default" at
+key 1 x s o t d d; check "a task's keys do nothing there" "▌▸ lead +nobody yet +default" at
+check "no setting is missing" "^$" sh -c "sed -n '/^local DEFAULTS/,/^}/s/^  \([a-z]*\) = .*/\1/p' init.lua | while read -r x; do echo \"\$1\" | grep -qE \"(^| )\$x  \" || echo \"\$x\"; done" sh "$(page)"
+check "a default says so" "^ +width +120 +default" page
+check "and one from init.lua" "^ +title +Test +init.lua" page
+# typed
+to width; check "a click on a number asks for one" "width, .*: a whole number from 40 to 500, now 120" screen
+put 9; check "a bad one is refused with the reason" "width takes a whole number from 40 to 500" screen
+check "and not kept" "No such file" kept
+key ctrl+u; put 60; check "a good one is in use at once" "^ {20}─{60}$" sh -c "echo \"\$1\" | sed 's/ *$//'" sh "$(screen)"
+check "and kept" '^{"width":60}$' kept
+check "the tab says that the board changed it" "width +60 +↺ this board" screen
+key r; check "one key puts it back" "width +120 +default" screen
+check "and nothing is left of it" "No such file" kept
+key enter; put 1.5; check "half a column is refused" "width takes" screen; key ctrl+u; put wide; check "so is a word" "width takes" screen; key esc
+to cwd; put /nowhere/at/all; check "a folder has to exist" "cwd takes a folder that exists" screen
+key ctrl+u; paste "$dir/log"; key enter; check "and to be one" "cwd takes a folder that exists" screen; key ctrl+u; paste "$dir"; key enter; check "one that does is kept" "\"cwd\":\"$dir\"" kept
+to message; key ctrl+u; put "Look"; check "a message has to name the file" "message takes one line with .file. in it" screen
+key ctrl+u; put "Look at {file} {slug}"; check "and nothing that isn't always there" "message takes" screen; key ctrl+u; put "Look at {file}"
+to folds; key ctrl+u; put "secret, hidden"; check "a list is typed with commas" '"folds":\["secret","hidden"\]' kept
+printf '## Secret plan\nunder it\n' > "$dir/recap.md"; m refresh > /dev/null; m open '{"slug":"tab:Recap"}' > /dev/null
+check "and changes the pages" "▸ Secret plan" screen
+key ,; to title; key ctrl+u; put "Mine"; check "a title is in the header at once" "^ Mine +Tasks" screen
+restart; check "all of it is there after a restart" "^ Mine +Tasks" screen; check "in the file and in use" "message +Look at .file. +↺ this board" screen
+# a button for the mouse
+press 52 "$(row ' title  ')"; check "a click on the button puts it back" "title +Test +init.lua" screen
+check "only that one" '"cwd".*"folds".*"message"' kept
+for x in cwd message folds; do press 52 "$(row " $x  ")"; done; check "until none is left" "No such file" kept
+}
+choices() {
+show; key ,; to worker; check "a click unfolds the workers, by their names" "◉ default" screen; key down down
+check "the arrows go to them" "▌ +○ other" at; key enter; check "enter chooses" "worker +other +↺ this board" screen
+check "and folds them" "▌▸ worker" at
+m start '{"slug":"mine"}' > /dev/null; check "that one starts the next task" '"worker":"other"' cat "$dir/tasks/mine/run.json"
+key r; check "back to the default one" "worker +default +default" screen
+to groups; check "a big one shows all of it" "Done +color green · glyph ✓ · show 5 · states done" screen; check "and where to change it" "init.lua: .groups. of this board" screen; key enter
+# the lead
+L=$(r api call -s "$s" session.new_window '{"focus":false,"window_label":"the boss","layout":{"block":{"flavor":"com.superlogical.terminal.shell","options":{"command":["sleep","60"]}}}}' | grep -oE 'block:[0-9a-f-]+' | head -1)
+L2=$(r api call -s "$s" session.new_window '{"focus":false,"layout":{"block":{"flavor":"com.superlogical.terminal.shell","options":{"command":["sh","-c","printf \"\\033]2;Second in line\\007\"; sleep 60"]}}}}' | grep -oE 'block:[0-9a-f-]+' | head -1)
+key pageup pageup pageup enter; check "the open tabs, by name" "○ [0-9]  the boss  …${L: -6}" screen
+check "or what they call themselves" "○ [0-9]  Second in line  …${L2: -6}" screen
+check "workers last" "mine  ….* works on mine" screen; check "the board isn't one of them" "^0$" sh -c "echo \"\$1\" | grep -c '…${B: -6}'" sh "$(screen)"
+key down enter; check "enter makes one the lead" "$L" cat "$dir/tasks/.lead"
+check "by its name on the tab" "▌▸ lead +the boss  …${L: -6} +↺ this board" at
+key enter; click "$(row "type a block's ID")"; put abcdef; check "an ID that isn't there is refused" "no block abcdef in this session" screen
+key ctrl+u; put "${B: -8}"; check "so is a block that can't be typed into" "is not a terminal" screen
+key ctrl+u; put "${L2: -6}"; check "the end of one is enough" "$L2" cat "$dir/tasks/.lead"
+r api call -s "$s" session.close_window "{\"window_id\":\"$(r api call -s "$s" session.describe_block "{\"block_id\":\"$L2\"}" | grep -oE 'window:[0-9a-f-]+' | head -1)\"}" > /dev/null
+check "a lead without a tab is told apart" "lead +…${L2: -6}, its tab is gone" screen
+key down up; check "with r before a in the footer" "r put back: nobody .*a write to the lead" screen
+key r; check "nobody again" "lead +nobody yet +default" screen; check "for other tools too" "No such file" cat "$dir/tasks/.lead"
+}
+changes() { # by others, by a broken file, in init.lua and by an extension
+show; key ,; echo '{"picture":7,"width":3,"nope":1}' > "$own"; check "a change from outside is taken" "picture +7 +↺ this board" screen
+check "what is wrong in it is not" "width +120 +default" screen; check "and says why" "⚠ width is ignored: it takes a whole" screen
+check "an unknown name too" "nope is ignored: it can't be set on the board" page
+printf '{"picture":' > "$own"; check "a half-written file is ignored" "⚠ the file is ignored, it isn't JSON" screen
+check "and changes nothing" "picture +7 +↺ this board" screen; key esc; check "it shows in the header" "Settings ⚠" screen
+restart; check "a board starts with it" "Settings ⚠" screen; key ,; check "without it" "picture +12 +default" screen
+to minutes; put 9; check "a change starts a new one" '^{"minutes":9}$' kept; check "and keeps the broken one" '^{"picture":$' cat "$own.broken"
+to every; put 600; sleep 1.2; echo '{"minutes":8}' > "$own"; sleep 1.5; check "a longer pause is in use at once" "minutes +9" screen
+m refresh > /dev/null; check "and a shorter one" "minutes +8" screen; echo '{"minutes":7,"every":2}' > "$own"; check "by itself again" "minutes +7" screen
+echo '{"minutes":6}' > "$own"; check "also after a new pause from outside" "minutes +6" screen; echo '{"minutes":7}' > "$own"; check "and once more" "minutes +7" screen
+# init.lua and an extension change later
+sed 's/name = "board"/name = "twin"/; s/title = "Test"/id = "twin", title = "Twin", minutes = 3/' "$dir/rex/init.lua" > "$dir/x"; cat "$dir/x" >> "$dir/rex/init.lua"
+echo 'return function(board) board.config.picture = board.config.minutes end' > "$dir/rex/extra.lua"; r config reload > /dev/null; restart; sleep 1
+T=; for _ in $(seq 20); do T=$(r api call -s "$s" session.new_window '{"focus":false,"layout":{"block":{"flavor":"board.twin.tasks"}}}' | grep -oE 'block:[0-9a-f-]+' | head -1); [ -n "$T" ] && break; sleep 0.3; done
+twin() { r block call -s "$s" -b "$T" page '{"slug":"tab:Settings"}' | sed 's/\\n/\
+/g'; }
+check "a second board of the folder has the change" "minutes +7 +↺ this board" twin
+check "an extension sees it, and its own is told apart" "picture +7 +extension" page
+to minutes; key esc r; check "put back on one" "minutes +5 +default" page; check "is put back on the other, to its own init.lua" "minutes +3 +init.lua" twin
+to picture; put 4; check "the board wins over an extension" "picture +4 +↺ this board" page; key r; check "and gives back what that set" "picture +7 +extension" page
+check "a setting nobody knows is shown" "Not the board's own" sh -c "sed -i.bak 's/title = \"Test\"/title = \"Test\", colour = \"red\"/' $dir/rex/init.lua; $(declare -f r m page); dir=$dir s=$s B=$B; r config reload > /dev/null; page"
+}
+
+case $1 in settings | choices | changes) "$1"; finish "$1";; esac
 if [ "$1" = pictures ]; then pictures; finish pictures; fi
 if [ "$1" = tabs ]; then tabs; finish tabs; fi
 
@@ -364,7 +453,7 @@ check "task written in the composer" "body" cat "$dir/tasks/two/task.md"
 key n; r send -s "$s" -b "$B" "Tree world"; key left left left left left backspace backspace; r send -s "$s" -b "$B" "e "; key home delete t end shift+enter
 r send -s "$s" -b "$B" "one two three"; key up home; r send -s "$s" -b "$B" "A "; key down end alt+backspace; r send -s "$s" -b "$B" "3"; key enter
 check "the cursor goes anywhere in the text" "A tree world +one two 3$" sh -c "tr '\n' ' ' < \"$dir/tasks/a-tree-world/task.md\" | sed 's/ *$//'"
-long=$(printf 'word%s ' $(seq 300)); key n; r api call -s "$s" block.event "{\"block_id\":\"$B\",\"event\":{\"type\":\"paste\",\"payload\":{\"text\":\"$long\"}}}" > /dev/null
+key n; paste "$(printf 'word%s ' $(seq 300))"
 check "a long text grows to the middle and scrolls" "↑ [0-9]+" screen
 check "the list stays above it" "Done" screen
 check "with a gap" "^gap$" sh -c "[ -z \"\$(echo \"\$1\" | sed -n 15p | tr -d ' ')\" ] && echo gap" sh "$(screen)"
