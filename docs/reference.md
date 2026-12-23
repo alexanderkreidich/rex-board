@@ -22,7 +22,7 @@ All but `dir` are optional. A setting replaces its default whole; the defaults a
 | --- | --- |
 | `dir` | the folder of tasks |
 | `id`, `title` | the block type is `board.ID.tasks`; the title is on screen |
-| `groups` | the list's groups: `title`, `states`, `glyph`, `color`, `show` (fold after N), `live` (say when the tab is gone) |
+| `groups` | the list's groups: `title`, `states`, `glyph`, `color`, `show` (fold after N), `live` (its tasks need an open tab), `gone` (where they go without one) |
 | `page` | a task's page, part by part: `title`, `file`, `states`, `color`, `fold` (starts folded), `steps` (only its `- [x]` lines, as a list), `step` (the step from `status.md`) |
 | `tabs` | pages beside the list, for what isn't one task, such as a recap an agent keeps: `title`, `file`, `minutes` (its own reading limit), `answer` (the command that gets an answer, [below](#questions-on-a-tab)). Their names are in the header |
 | `folds` | how the headings of folded sections start |
@@ -31,6 +31,7 @@ All but `dir` are optional. A setting replaces its default whole; the defaults a
 | `picture` | the most rows a picture's preview may take, 12 by default; 0 leaves only its buttons |
 | `guide` | your own rules for workers instead of REPORT.md |
 | `workers` | commands by name; `worker: NAME` in `task.md` picks one, else `default` |
+| `resume` | commands by the same names that open an agent's last session again, [below](#any-agent) |
 | `cwd` | where workers start; `cwd:` in `task.md` wins, the task's folder is the default |
 | `message` | what is typed into the worker's tab when you write to it |
 | `keys` | `{ key, title, open = URL }` or `{ key, title, run = COMMAND }` |
@@ -40,6 +41,20 @@ All but `dir` are optional. A setting replaces its default whole; the defaults a
 
 Commands are lists, not shell lines. They can use `{dir}`, `{slug}`, `{title}`, `{state}`, `{task.X}`, `{status.X}` and
 `{run.X}`, `{guide}`, and hooks also `{previous}`. A key whose value is missing isn't offered: `{status.pr}` shows only with a PR.
+
+## Any agent
+
+The board knows nothing about the agent in a tab. All it needs is two commands, one that starts it and one that opens its last session
+again. `t` on a task whose tab is closed runs the second, and so does writing to it:
+
+```lua
+workers = { codex = { "codex", "Read {dir}/task.md and do it. Keep {dir}/status.md current." } },
+resume = { codex = { "codex", "resume", "--last", "{message}" } },
+```
+
+`{message}` is what `message` says about your words; its argument is left out when there are none. The command runs in the task's folder, where
+the agent worked, so "the last session here" is the right one: `claude --continue`, `codex resume --last`, `pi --continue`. A worker without
+`resume` is started anew with your words in its `inbox/`.
 
 ## Questions on a tab
 
@@ -53,8 +68,21 @@ Options: yes, everyone (recommended) · wait for Monday
 ```
 
 A digit goes to that question, also in a folded section, and picks the recommended answer; `enter` sends it. `↑↓` and `enter`, or a click,
-pick another; `a` writes your own words. The command gets the question without its number. Its last line of output shows in the
-footer; when it fails, the answer stays picked. An answered question has a `✓`.
+pick another. Under each question `✎ write your own` (or `a`) takes your own words; with `write = { "my-tool", "{question}", "{answer}" }`
+they go to that command, for example to a lead agent instead of the one who asked. The command gets the question without its number. Its last line of output shows in the
+footer; when it fails, the answer stays picked. An answered question has a `✓`. When the
+file is written anew, the cursor stays on its question, and an answer picked for a question that is gone is let go.
+
+## A lead
+
+One agent can run the others: it writes the tasks, starts them and keeps a tab such as a recap. Any block of the session can be it:
+
+```sh
+rex block call -b BLOCK lead '{"block":"block:…"}'   # BLOCK is the board; the end of the ID is enough
+```
+
+Then `a` anywhere on a tab writes to it, and answers go to it when the tab has no `answer` or `write` of its own. It gets a file in the
+folder's `.inbox/` and a line that points at it. The choice is in the folder's `.lead`.
 
 ## Automation through Rex
 
@@ -68,6 +96,7 @@ rex block call -b BLOCK archive '{"slug":"title"}'
 rex block call -b BLOCK page    '{"slug":"title","width":100}'   # the page as text, and warnings; tab:TITLE for a tab, also in `open`
 rex block call -b BLOCK preview '{"text":"| a | b |\n|---|---|"}'
 rex block call -b BLOCK guide
+rex block call -b BLOCK lead    '{"block":"block:…"}'            # who gets what you write on a tab; without `block`, who it is now
 rex block call -b BLOCK refresh
 ```
 

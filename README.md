@@ -9,7 +9,7 @@ key, and read results as pages with tables, diagrams and pictures instead of wal
 ![The board: what needs you, what is in progress, what is done](docs/list.png)
 
 - **Native to Rex.** Built on Rex's plugin blocks, and the board is written fully in Lua.
-- **Any agent.** A worker is a command in a Rex tab: Claude Code, Codex, a script.
+- **Any agent.** A worker is a command in a Rex tab: Claude Code, Codex, Pi, a script. The board never asks which.
 - **Plain files.** A task is a folder of Markdown. No server, no database, nothing to build.
 - **Yours to change.** Groups, pages, keys, workers and hooks are settings; the rest is a small Lua module.
 
@@ -33,6 +33,9 @@ there. `o` opens the file in its own app on your computer, also when the board r
 
 An agent that needs you puts its question and options at the top. Press the number, then `enter`: the answer lands in the
 agent's inbox and its tab.
+
+`a` writes to an agent in your own words. A task whose tab is gone waits under Stopped: write to it and it goes on
+in the session it had. `t` opens a tab, also a closed one.
 
 ## Install
 
