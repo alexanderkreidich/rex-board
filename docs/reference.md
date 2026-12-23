@@ -3,7 +3,7 @@
 ## Keys
 
 `↑↓` move, `enter` open, `esc` back, `n` new, `s` start its worker, `t` go to its tab, `a` write to it, `x` archive,
-`d` unfold a long group, `tab` the next tab, when the settings have any.
+`d` unfold a long group, `tab` the next tab, when the settings have any, `,` [Settings](#the-settings-tab).
 
 On a task's page: `↑↓` go line by line, `tab` to the next part, `enter` folds and unfolds a part or picks the answer on the
 line, `d` unfolds all, `c` copies the page, `1`–`9`
@@ -16,31 +16,52 @@ With the mouse: a click opens a task, folds a part, picks an answer or opens a f
 
 ## Settings
 
-All but `dir` are optional. A setting replaces its default whole; the defaults are at the top of `init.lua`.
+All but `dir` are optional. A setting replaces its default whole; the defaults are at the top of `init.lua`. Those with a ✎ can also be
+changed [on the board](#the-settings-tab).
 
 | Setting | What |
 | --- | --- |
 | `dir` | the folder of tasks |
-| `id`, `title` | the block type is `board.ID.tasks`; the title is on screen |
+| `id`, `title` ✎ | the block type is `board.ID.tasks`; the title is on screen |
 | `groups` | the list's groups: `title`, `states`, `glyph`, `color`, `show` (fold after N), `live` (its tasks need an open tab), `gone` (where they go without one) |
 | `page` | a task's page, part by part: `title`, `file`, `states`, `color`, `fold` (starts folded), `steps` (only its `- [x]` lines, as a list), `step` (the step from `status.md`) |
 | `tabs` | pages beside the list, for what isn't one task, such as a recap an agent keeps: `title`, `file`, `minutes` (its own reading limit), `answer` (the command that gets an answer, [below](#questions-on-a-tab)). Their names are in the header |
-| `folds` | how the headings of folded sections start |
-| `minutes` | how long `result.md` may take to read, 5 by default; `page` warns above it |
-| `width` | the board's widest, 120 columns by default; a wider pane has it in the middle |
-| `picture` | the most rows a picture's preview may take, 12 by default; 0 leaves only its buttons |
-| `guide` | your own rules for workers instead of REPORT.md |
-| `workers` | commands by name; `worker: NAME` in `task.md` picks one, else `default` |
+| `folds` ✎ | how the headings of folded sections start |
+| `minutes` ✎ | how long `result.md` may take to read, 5 by default; `page` warns above it |
+| `width` ✎ | the board's widest, 120 columns by default; a wider pane has it in the middle |
+| `picture` ✎ | the most rows a picture's preview may take, 12 by default; 0 leaves only its buttons |
+| `guide` ✎ | your own rules for workers instead of REPORT.md |
+| `workers` | commands by name; `worker: NAME` in `task.md` picks one, else `worker` |
+| `worker` ✎ | the name of the worker that starts a task without its own, `default` by default |
 | `resume` | commands by the same names that open an agent's last session again, [below](#any-agent) |
-| `cwd` | where workers start; `cwd:` in `task.md` wins, the task's folder is the default |
-| `message` | what is typed into the worker's tab when you write to it |
+| `cwd` ✎ | where workers start; `cwd:` in `task.md` wins, the task's folder is the default |
+| `message` ✎ | what is typed into the worker's tab when you write to it |
 | `keys` | `{ key, title, open = URL }` or `{ key, title, run = COMMAND }` |
 | `hooks` | `{ state, run = COMMAND }`, run when a task enters that state (any state without `state`) |
-| `every` | seconds between reads, 4 by default |
+| `every` ✎ | seconds between reads, 4 by default |
 | `extend` | a Lua module of yours, below |
 
 Commands are lists, not shell lines. They can use `{dir}`, `{slug}`, `{title}`, `{state}`, `{task.X}`, `{status.X}` and
 `{run.X}`, `{guide}`, and hooks also `{previous}`. A key whose value is missing isn't offered: `{status.pr}` shows only with a PR.
+
+## The Settings tab
+
+`,` on the list or on a tab, or a click in the header, opens it. It lists every setting with its value and where that comes from: the
+default, Rex's `init.lua`, an extension or this board. What differs from the default is bold.
+
+`enter` or a click changes the setting on the line: a number, a text, a path or a list with commas is typed; `lead` and `worker` are chosen
+from what unfolds. `r`, or a click on `↺ this board`, puts it back. A value that can't be is refused with the reason. The settings without
+a ✎ unfold to show all of their value; they are changed in `init.lua`.
+
+A change applies at once, without `rex config reload`, and wins over `init.lua`, also over a later edit there, until it is put back. It is
+kept in `.settings.json` of the folder of tasks, so all boards of that folder share it within `every` seconds. Any tool can write the file:
+
+```json
+{"width":100,"worker":"codex"}
+```
+
+A value in it that can't be is ignored, and so is a file that isn't JSON: the tab says why, its name in the header gets a `⚠`, and Rex's log
+has it. The next change on the board starts a new file and keeps the broken one as `.settings.json.broken`.
 
 ## Any agent
 
@@ -75,7 +96,8 @@ file is written anew, the cursor stays on its question, and an answer picked for
 
 ## A lead
 
-One agent can run the others: it writes the tasks, starts them and keeps a tab such as a recap. Any block of the session can be it:
+One agent can run the others: it writes the tasks, starts them and keeps a tab such as a recap. Any terminal of the session can be it.
+Choose it under `lead` on [the Settings tab](#the-settings-tab), from the open tabs or by its block's ID, or with a command:
 
 ```sh
 rex block call -b BLOCK lead '{"block":"block:…"}'   # BLOCK is the board; the end of the ID is enough
@@ -117,7 +139,7 @@ return function(board)
 end
 ```
 
-`board` also has `config`, `tasks`, `blocks` (the open boards, as keys), `fences`, and `new`, `start`, `go`, `send`, `archive`, `refresh`. Rex can't make its calls
+`board` also has `config` (what is in effect; a change on the Settings tab wins over yours and is there at once), `tasks`, `blocks` (the open boards, as keys), `fences`, and `new`, `start`, `go`, `send`, `archive`, `refresh`. Rex can't make its calls
 inside `pcall`, and stops a command after 30 seconds unless you pass `timeout`.
 
 ## Pictures and videos

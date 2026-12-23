@@ -4,6 +4,7 @@
 local markdown = require("board.markdown")
 local composer = require("board.composer")
 local picture = require("board.picture")
+local settings = require("board.settings")
 local HOME = os.getenv("HOME")
 local HERE = "" -- this folder, for the guide's path
 for dir in package.path:gmatch("([^;]*)%?%.lua") do
@@ -47,6 +48,7 @@ local DEFAULTS = {
       .. "needs-input, done, failed) and `step`, one short line. Questions go to questions.md, the outcome to result.md: "
       .. "write both as {guide} says." },
   },
+  worker = "default", -- the one that starts a task without `worker:`
   resume = { -- by the same names: opens the last session the agent had in the task's folder. The argument with {message} is left
     -- out when there is nothing to say
     default = { "claude", "--continue", "{message}" } },
@@ -55,13 +57,14 @@ local DEFAULTS = {
   hooks = {}, -- { state = "done", run = { "say", "{title}" } }; without `state`, on every change
 }
 
-local config = {}
+local config, given = {}, {}
 for k, v in pairs(DEFAULTS) do config[k] = v end
-for k, v in pairs(rex.settings or {}) do config[k] = v end
-if (rex.settings or {}).workers and not rex.settings.resume then config.resume = {} end -- how your own workers resume is yours to say
-assert(config.dir, "board: settings.dir, the folder of tasks, is required")
-config.dir = config.dir:gsub("^~", HOME):gsub("/$", "")
-config.guide = config.guide:gsub("^~", HOME)
+for k, v in pairs(rex.settings or {}) do given[k] = v end
+assert(given.dir, "board: settings.dir, the folder of tasks, is required")
+given.dir = given.dir:gsub("^~", HOME):gsub("/$", "")
+given.guide = given.guide and given.guide:gsub("^~", HOME)
+if given.workers and not given.resume then given.resume = {} end -- how your own workers resume is yours to say
+for k, v in pairs(given) do config[k] = v end
 
 -- What an extension gets (settings.extend = "module", a module returning function(board)).
 local board = { config = config, tasks = {}, keys = {}, hooks = {}, decorate = nil, fences = markdown.fences }
@@ -72,6 +75,10 @@ for i, x in ipairs(config.tabs) do
   tabs[i] = { slug = "tab:" .. x.title, title = x.title, minutes = x.minutes, answer = x.answer, write = x.write, file = file, dir = file:match("^(.*)/"), stamp = "" }
   tabs[tabs[i].slug] = tabs[i]
 end
+-- The last tab is the board's own, and only in the header: `tab` goes round yours.
+local SETTINGS = { title = tabs["tab:Settings"] and "Board settings" or "Settings", settings = true, file = config.dir .. "/.settings.json", dir = config.dir, stamp = "" }
+SETTINGS.slug = "tab:" .. SETTINGS.title
+tabs[SETTINGS.slug] = SETTINGS
 board.blocks = blocks -- the open boards, as keys
 
 -- ---------- files ----------
@@ -100,6 +107,8 @@ local function front(text) -- the `key: value` lines between the first two `---`
   end
   return out, body or text
 end
+
+settings.open{ config = config, given = given, defaults = DEFAULTS, path = SETTINGS.file, write = write }
 
 -- "{dir}", "{status.pr}" … filled in from a task; nil when a value is missing, so a key without its PR isn't offered.
 local function fill(template, task, extra)
@@ -177,6 +186,19 @@ end
 
 local function redraw() for b in pairs(blocks) do b:redraw() end end
 
+local function complain() for _, x in ipairs(settings.bad) do rex.log("warn", "board: " .. SETTINGS.file .. ": " .. x) end end
+local watch -- (b): reads the folder every `every` seconds
+local function reread() -- the changes made on the Settings tab, also on another board of this folder
+  local title = config.title
+  if not settings.read() then return end
+  complain()
+  for b in pairs(blocks) do
+    b.cache.page_key = nil
+    if config.title ~= title then b:set_title(config.title) end
+    if b.cache.every ~= config.every then watch(b) end
+  end
+end
+
 local function run_command(argv, task, b, from)
   local r, err = rex.exec(argv, { cwd = task and task.dir, timeout = 600, 
     env = { PATH = rex.exec.login_path(), REX_BLOCK = from or b.id, REX_SESSION = false } }) -- the server may have one, of whoever started it
@@ -199,11 +221,32 @@ end
 -- `probe` also asks which Rex tabs are open. Only the timer does, before anything else: Rex saves the layout after each change
 -- and waits for a block that is in a call, so a session call late in a long one stops both for 10 s (1.1.0-preview.2).
 local alive, probed = {}, 0
+local terminals = {} -- { ID, name }, in the order of their Rex tabs; only while Settings is on the screen
+local TERMINAL = "com.superlogical.terminal"
+
+local function name_terminals()
+  local out = {}
+  for i, w in ipairs((rex.session.view{} or {}).windows or {}) do
+    for _, layer in ipairs(w.layers) do
+      for _, x in ipairs(layer.blocks) do
+        if x.creator_name == TERMINAL then
+          local name = not w.label:find("^Window %x+$") and w.label or (rex.block(x.block_id):title{} or {}).title or ""
+          out[#out + 1] = { x.block_id, i .. "  " .. (name ~= "" and name or x.label) }
+        end
+      end
+    end
+  end
+  terminals = out
+end
+
 local function refresh(b, probe)
   if loading then return end
   loading = true
   local asked = os.time()
   local listed = probe and rex.session.list_blocks{}
+  for x in pairs(probe and blocks or {}) do
+    if x.state.page and x.state.at == SETTINGS.slug then name_terminals() break end
+  end
   local argv = { "sh", "-c", STAT, "sh", config.dir }
   for _, x in ipairs(tabs) do argv[#argv + 1] = x.file end
   local r, err = rex.exec(argv, { timeout = 20 })
@@ -212,12 +255,13 @@ local function refresh(b, probe)
     problem = "can't read " .. config.dir .. ": " .. (err or r.stderr:match("[^\n]*") or "")
     return redraw()
   end
+  reread()
   local files, tasks, slugs = {}, {}, {}
   if listed then
     alive, probed, b.cache.terminal = {}, asked, nil
     for _, x in ipairs(listed.blocks) do
       alive[x.block_id] = true
-      if x.creator_name == "com.superlogical.terminal" then b.cache.terminal = b.cache.terminal or x.block_id end
+      if x.creator_name == TERMINAL then b.cache.terminal = b.cache.terminal or x.block_id end
     end
   end
   for _, x in ipairs(tabs) do
@@ -294,6 +338,7 @@ function board.set_lead(b, block)
   local x = rex.session.list_blocks{} or { blocks = {} }
   for _, y in ipairs(x.blocks) do
     if #block > 5 and y.block_id:sub(-#block) == block then
+      if y.creator_name ~= TERMINAL then return false, "block " .. block .. " is not a terminal, nothing can be typed there" end
       write(config.dir .. "/.lead", rex.json.encode{ block = y.block_id })
       refresh(b)
       return true, "the lead is " .. y.block_id
@@ -335,7 +380,7 @@ end
 
 function board.start(b, task)
   if task.live then return board.go(b, task) end
-  local name = task.task.worker or "default"
+  local name = task.task.worker or config.worker
   local argv = config.workers[name] and fill_all(config.workers[name], task)
   if not argv then return false, "no worker `" .. name .. "` in the settings" end
   return launch(b, task, name, argv, false)
@@ -365,7 +410,11 @@ function board.archive(b, task)
   return true, "archived: " .. task.title
 end
 
-if config.extend then require(config.extend)(board) end
+if config.extend then
+  require(config.extend)(board)
+  settings.lay() -- what was set on the board wins over the extension too
+end
+complain()
 
 -- ---------- drawing ----------
 
@@ -561,6 +610,20 @@ local function steps_of(text) -- the task's points from status.md, without their
   return table.concat(out, "\n")
 end
 
+local function lead_facts() -- for the Settings tab: its name, and the terminals to choose from, those that work on a task last
+  local to, works, out = lead(), {}, { options = {} }
+  for _, t in ipairs(board.tasks) do works[t.run.block or ""] = t.slug end
+  for _, busy in ipairs{ false, true } do
+    for _, x in ipairs(terminals) do
+      local on = works[x[1]]
+      if (on ~= nil) == busy then out.options[#out.options + 1] = { x[1], x[2], "…" .. x[1]:sub(-6) .. (on and "  works on " .. on or "") } end
+      if to and x[1] == to.block then out.value = x[2]:gsub("^%d+  ", "") .. "  …" .. x[1]:sub(-6) end
+    end
+  end
+  if to then out.block, out.value = to.block, out.value or "…" .. to.block:sub(-6) .. (alive[to.block] and "" or ", its tab is gone") end
+  return out
+end
+
 local function page_lines(t, w, open, choice, page)
   local lines = { {} }
   page.lines, page.numbers, page.warnings = lines, {}, {}
@@ -576,6 +639,15 @@ local function page_lines(t, w, open, choice, page)
     if minutes > most then
       page.warnings[#page.warnings + 1] = ("%s takes about %d min to read, the limit is %d: cut it, or move evidence to notes/"):format(name, minutes, most)
     end
+  end
+  if t.settings then
+    page.tab, page.warnings = true, settings.bad
+    for _, l in ipairs(settings.lines(w, open, lead_facts())) do
+      if l.item then page.numbers[#page.numbers + 1], l.number = l.item, #page.numbers + 1 end
+      lines[#lines + 1] = l
+      page.first = page.first or l.item and #lines
+    end
+    return page
   end
   if tabs[t.slug] then
     page.tab = true
@@ -648,6 +720,7 @@ local function turn_to(b, slug) -- the page of a task or a tab; without a slug t
   if tabs[slug or ""] then st.back = st.at end
   st.at, st.page = slug or st.at, slug and true or nil
   b.cache.top, b.cache.pick, b.cache.focus = 0, nil, nil
+  if slug == SETTINGS.slug then b:after(0, function() refresh(b, true) end) end -- for the names of the open tabs
 end
 
 local function is_open(b, t, key, default)
@@ -665,13 +738,13 @@ end
 
 local function mark(page, l) -- what a line is, wherever it stands: a heading, a question or an answer
   local x = l and page.numbers[l.number or 0]
-  return l and (l.fold or l.asks or x and x.question and x.question .. "\n" .. (x.option or ""))
+  return l and (l.fold or l.asks or x and x.mark or x and x.question and x.question .. "\n" .. (x.option or ""))
 end
 
 local function page_of(b, t, w) -- drawn again only when its files, the width or the folds change
   local pick, sent = b.cache.pick, (b.state.sent or {})[t.slug] or {}
   local key = table.concat({ t.slug, t.stamp, w, tostring(b.state.open), rex.json.encode((b.state.folds or {})[t.slug] or {}), age(t.at), pick and pick.question .. pick.option or "", rex.json.encode(sent), b.cache.height }, "|")
-  if b.cache.page_key ~= key then
+  if t.settings or b.cache.page_key ~= key then
     b.cache.page_key = key
     local page, old, at = { pictures = {}, sent = sent }, b.cache.page, b.cache.focus
     page.show = show(b, page)
@@ -687,7 +760,7 @@ local function page_of(b, t, w) -- drawn again only when its files, the width or
         break
       end
     end
-    b.cache.focus = page.lines[at or 0] and at
+    b.cache.focus = page.lines[at or 0] and at or page.first
     for _, x in ipairs(page.numbers) do held = held or pick and x.question == pick.question and x.option == pick.option end
     if not held then b.cache.pick = nil end -- its question is gone, or folded away
   end
@@ -725,13 +798,16 @@ local function hints(b, t)
   local next_tab = #tabs > 0 and not (b.state.page and t) -- on the list and on a tab
   local out = b.state.page and { { "esc", "back" }, { "tab", next_tab and "next tab" or "next" }, { "d", b.state.open and "fold details" or "unfold all" }, { "c", "copy" } }
     or { { "enter", "open" }, { "n", "new" }, next_tab and { "tab", tabs[1].title } or nil }
+  if b.state.at == SETTINGS.slug then table.remove(out, 3) end -- nothing there is worth unfolding at once
   local here = b.state.page and b.cache.page and b.cache.page.lines[b.cache.focus or 0] or {}
   if b.state.page and b.cache.pick and not other_choice(b, here) then return { { "enter", "send: " .. b.cache.pick.option }, { "esc", "cancel" } } end
   if b.state.page and b.cache.page then
-    local function what(x) return x.own and "write" or x.question and "choose" or x.caption and "view" or "open file" end
+    local function what(x) return x.what or x.own and "write" or x.question and "choose" or x.caption and "view" or "open file" end
     if other_choice(b, here) then
       table.insert(out, 1, { "enter", what(b.cache.page.numbers[here.number]) })
       if here.app then table.insert(out, 2, { "o", "open in its app" }) end
+      local set = b.cache.page.numbers[here.number].setting
+      if set and (set.key == "lead" and lead() or settings.back(set.key)) then table.insert(out, 2, { "r", settings.back(set.key) or "put back: nobody" }) end
     elseif here.fold then table.insert(out, 1, { "enter", here.folded and "unfold" or "fold" }) end
     local first, last = {}, {}
     for i, x in ipairs(b.cache.page.tab and {} or b.cache.page.numbers) do
@@ -739,7 +815,7 @@ local function hints(b, t)
     end
     local tab = not t and tabs[b.state.at or ""]
     if tab and (tab.answer or lead()) then
-      if question_at(b) then table.insert(out, 1, { "a", "own words" }) elseif lead() then table.insert(out, 1, { "a", "write to the lead" }) end
+      if question_at(b) then table.insert(out, 1, { "a", "own words" }) elseif lead() then table.insert(out, tab.settings and #out + 1 or 1, { "a", "write to the lead" }) end
       for _, l in ipairs(b.cache.page.lines) do if l.nth and l.nth <= 9 then first.question, last.question = first.question or l.nth, l.nth end end
     end
     for _, k in ipairs{ "question", "choose", "view", "open file" } do
@@ -755,6 +831,7 @@ local function hints(b, t)
     for _, k in ipairs(own_keys(t)) do out[#out + 1] = { k.key, k.title } end
     out[#out + 1] = { "x", "archive" }
   end
+  if not b.state.page then out[#out + 1] = { ",", "settings" } end
   return out
 end
 
@@ -823,15 +900,16 @@ local function draw(b, f)
   local t, page = by_slug[st.at or ""], shown(b)
   b.cache.screen, b.cache.tabs = {}, {}
   local top = { style.bold(fit(config.title .. (st.page and t and " / " .. t.slug or ""), w - 8)) }
-  if #tabs > 0 and not (st.page and t) then
+  if not (st.page and t) then
     local x = rex.text.width(config.title)
-    for i = 0, #tabs do
-      local name, here = i == 0 and "Tasks" or tabs[i].title, page == tabs[i]
-      local old = i > 0 and tabs[i].at and " " .. age(tabs[i].at) or ""
+    for i = 0, #tabs + 1 do
+      local tab = i > #tabs and SETTINGS or tabs[i]
+      local name, here = i == 0 and "Tasks" or tab.title, page == tab
+      local old = tab and (tab.at and " " .. age(tab.at) or tab.settings and #settings.bad > 0 and " ⚠") or ""
       local to = x + 3 + rex.text.width(name .. old)
       if to > w - 8 then break end
       top[#top + 1], top[#top + 2], top[#top + 3] = "   ", here and style["bold underline"](name) or style.dim(name), style.dim(old)
-      b.cache.tabs[#b.cache.tabs + 1] = { from = x + 3, to = to, slug = i > 0 and tabs[i].slug or nil }
+      b.cache.tabs[#b.cache.tabs + 1] = { from = x + 3, to = to, slug = tab and tab.slug }
       x = to
     end
   end
@@ -1041,10 +1119,42 @@ local function to_question(b, t, n) -- on a tab: goes to question n, its recomme
   if at <= top + 1 or last >= top + rows then b.cache.top = math.max(at - 3, 0) end
 end
 
+local function set(b, key, x) -- a setting; without a value puts it back
+  if key ~= "lead" then
+    local ok, note = settings.set(key, x)
+    reread()
+    redraw()
+    return ok, note
+  end
+  if x then return board.set_lead(b, x) end
+  os.remove(config.dir .. "/.lead")
+  redraw()
+  return true, "nobody is the lead"
+end
+
+local function change(b, t, x, back) -- a line of the Settings tab: puts its setting back, unfolds it, chooses the value or asks for one
+  local key = x.setting.key
+  local function done(ok)
+    if not ok then return end
+    toggle(b, t, key, true)
+    for i, l in ipairs(b.cache.page.lines) do if l.number and b.cache.page.numbers[l.number].mark == key then b.cache.focus = i end end
+  end
+  if back then return act(b, set, key) end
+  if x.folded ~= nil then return toggle(b, t, key, not x.folded) end
+  if x.value then return done(act(b, set, key, x.value)) end
+  compose(b, settings.asks(x.setting), "save", function(_, text)
+    local ok, note = set(b, key, text)
+    done(ok)
+    return ok, note
+  end)
+  if key ~= "lead" then composer.insert(b.cache.composer, settings.typed(x.setting)) end
+end
+
 local function use_number(b, t, n, app) -- picks an answer (enter sends it), views a picture or a video, or opens a file in its app
   local x = b.cache.page and b.cache.page.numbers[n]
   if not x then return end
   for i, l in ipairs(b.cache.page.lines) do if l.number == n and not l.skip then b.cache.focus = i break end end
+  if x.setting then return change(b, t, x, app) end
   if x.own then return write_own(b, t, x.question) end
   if x.caption and not app then return act(b, view, x) end
   if x.file then
@@ -1067,10 +1177,15 @@ local function board_key(b, e)
   elseif key == "esc" then if b.cache.pick then b.cache.pick = nil else turn_to(b) end
   elseif key == "d" then
     if st.page then st.open, st.folds, b.cache.focus = not st.open, nil, nil else st.unfold = not st.unfold end
-  elseif key == "tab" and #tabs > 0 and not (st.page and t) then
+  elseif key == "tab" and (#tabs > 0 or page) and not (st.page and t) then
     local at = 0
     for i, x in ipairs(tabs) do if x == page then at = i end end
+    if page == SETTINGS then at = #tabs end
     turn_to(b, tabs[at + 1] and tabs[at + 1].slug)
+  elseif key == "," and not (st.page and t) then turn_to(b, SETTINGS.slug)
+  elseif key == "r" and page == SETTINGS and b.cache.page then
+    local l = b.cache.page.lines[b.cache.focus or 0]
+    if l and l.number then use_number(b, page, l.number, true) end
   elseif key == "tab" and st.page and b.cache.page then
     local at, first, top, rows = nil, nil, b.cache.top or 0, b.cache.rows or 1
     local from = b.cache.focus or top
@@ -1137,6 +1252,15 @@ local function task_method(description, args, fn)
   end }
 end
 
+function watch(b)
+  if b.cache.timer then b.cache.timer:stop() end
+  b.cache.every = config.every
+  b.cache.timer = b:every(config.every, function()
+    refresh(b, true)
+    b:after(0, function() load_pictures(b) end)
+  end)
+end
+
 rex.block_type{
   name = "board." .. (config.id or "main") .. ".tasks",
   title = config.title,
@@ -1152,10 +1276,7 @@ rex.block_type{
         if x.label == VIEWER then rex.session.close_layer{ layer_id = x.layer_id } end
       end
     end)
-    b:every(config.every, function()
-      refresh(b, true)
-      b:after(0, function() load_pictures(b) end)
-    end)
+    watch(b)
   end,
   close = function(b) blocks[b] = nil end,
   draw = draw,
@@ -1195,8 +1316,8 @@ rex.block_type{
         if e.y > g.text then composer.click(b.cache.composer, e.y - g.text, e.x - g.left - 2) end
       elseif hit == "send" then send_pick(b, t)
       elseif type(hit) == "number" then
-        local app = b.cache.page.lines[b.cache.top + e.y - g.head].app
-        use_number(b, t, hit, app and e.x - g.left >= app)
+        local l, col = b.cache.page.lines[b.cache.top + e.y - g.head], e.x - g.left
+        use_number(b, t, hit, l.app and col >= l.app or l.back and col >= l.back and col < l.back + settings.BACK)
       elseif type(hit) == "table" then
         toggle(b, t, hit.fold, not hit.folded)
         b.cache.focus = b.cache.top + e.y - g.head
@@ -1241,6 +1362,7 @@ rex.block_type{
     end },
     page = { description = "A task's page as text, or a tab's, and what it can't draw", args = { slug = "string", width = "integer?" }, run = function(b, a)
       local t = by_slug[a.slug] or tabs[a.slug] or error("no task " .. a.slug, 0)
+      if t == SETTINGS then name_terminals() end
       local p, rows = page_lines(t, a.width or 100, function(_, default) return default end, function() end, { show = describe(b) }), {}
       for i, l in ipairs(p.lines) do rows[i] = l.row or {} end
       return { page = markdown.plain(rows), warnings = rex.json.array(p.warnings) }

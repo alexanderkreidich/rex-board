@@ -11,7 +11,8 @@ key, and read results as pages with tables, diagrams and pictures instead of wal
 - **Native to Rex.** Built on Rex's plugin blocks, and the board is written fully in Lua.
 - **Any agent.** A worker is a command in a Rex tab: Claude Code, Codex, Pi, a script. The board never asks which.
 - **Plain files.** A task is a folder of Markdown. No server, no database, nothing to build.
-- **Yours to change.** Groups, pages, keys, workers and hooks are settings; the rest is a small Lua module.
+- **Yours to change.** Groups, pages, keys, workers and hooks are settings, the simple ones on the board itself with `,`; the rest is a
+  small Lua module.
 
 ## Read the work, not the log
 
