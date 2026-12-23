@@ -294,9 +294,9 @@ function board.set_lead(b, block)
   local x = rex.session.list_blocks{} or { blocks = {} }
   for _, y in ipairs(x.blocks) do
     if #block > 5 and y.block_id:sub(-#block) == block then
-      write(config.dir .. "/.lead", rex.json.encode{ block = y.block_id, label = y.label })
+      write(config.dir .. "/.lead", rex.json.encode{ block = y.block_id })
       refresh(b)
-      return true, "the lead is " .. (y.label or "") .. " " .. y.block_id
+      return true, "the lead is " .. y.block_id
     end
   end
   return false, "no block " .. block .. " in this session"
@@ -311,7 +311,7 @@ function board.tell(b, text) -- to the lead: a file, and a line that points at i
   if not (r and r.ok) then return false, "can't write to " .. config.dir .. "/.inbox" end
   write(file, text .. "\n")
   local ok, err = rex.block(to.block):input{ parts = { { paste = fill(config.message, {}, { file = file }) }, { key = "enter" } } }
-  return ok ~= nil, ok and "sent to " .. (to.label or "the lead") or "not typed: " .. tostring(err)
+  return ok ~= nil, ok and "sent to the lead" or "not typed: " .. tostring(err)
 end
 
 -- Opens a closed worker's tab with the session it had, whatever agent it is: only the settings know how.
