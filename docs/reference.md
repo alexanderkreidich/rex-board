@@ -3,7 +3,7 @@
 ## Keys
 
 `↑↓` move, `enter` open, `esc` back, `n` new, `s` start its worker, `t` go to its tab, `a` write to it, `x` archive,
-`d` unfold a long group.
+`d` unfold a long group, `tab` the next tab, when the settings have any.
 
 On a task's page: `↑↓` go line by line, `tab` to the next part, `enter` folds and unfolds a part or picks the answer on the
 line, `d` unfolds all, `c` copies the page, `1`–`9`
@@ -24,6 +24,7 @@ All but `dir` are optional. A setting replaces its default whole; the defaults a
 | `id`, `title` | the block type is `board.ID.tasks`; the title is on screen |
 | `groups` | the list's groups: `title`, `states`, `glyph`, `color`, `show` (fold after N), `live` (say when the tab is gone) |
 | `page` | a task's page, part by part: `title`, `file`, `states`, `color`, `fold` (starts folded), `steps` (only its `- [x]` lines, as a list), `step` (the step from `status.md`) |
+| `tabs` | pages beside the list, for what isn't one task, such as a recap an agent keeps: `title`, `file`, `minutes` (its own reading limit). Their names are in the header |
 | `folds` | how the headings of folded sections start |
 | `minutes` | how long `result.md` may take to read, 5 by default; `page` warns above it |
 | `width` | the board's widest, 120 columns by default; a wider pane has it in the middle |
@@ -49,7 +50,7 @@ rex block call -b BLOCK start   '{"slug":"title"}'
 rex block call -b BLOCK send    '{"slug":"title","text":"Use the blue one"}'
 rex block call -b BLOCK open    '{"slug":"title"}'
 rex block call -b BLOCK archive '{"slug":"title"}'
-rex block call -b BLOCK page    '{"slug":"title","width":100}'   # the page as text, and warnings
+rex block call -b BLOCK page    '{"slug":"title","width":100}'   # the page as text, and warnings; tab:TITLE for a tab, also in `open`
 rex block call -b BLOCK preview '{"text":"| a | b |\n|---|---|"}'
 rex block call -b BLOCK guide
 rex block call -b BLOCK refresh

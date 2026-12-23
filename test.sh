@@ -27,6 +27,7 @@ end
 L
 cat > "$dir/rex/init.lua" <<L
 rex.plugin{ name = "board", module = "board", settings = { title = "Test", dir = "$dir/tasks", every = 1, extend = "extra",
+  tabs = { { title = "Recap", file = "$dir/recap.md", minutes = 1 } },
   workers = { default = { "sh", "$dir/worker.sh", "{dir}" } },
   keys = { { key = "p", title = "PR", run = { "sh", "-c", "echo opened \$1", "sh", "{status.pr}" } } },
   hooks = { { state = "done", run = { "sh", "-c", "echo \$1 >> $dir/hook", "sh", "{slug}" } } } } }
@@ -58,7 +59,7 @@ once() { # check a call that must not be repeated
   if grep -qE -- "$want" <<< "$out"; then echo "ok   $name"; else echo "FAIL $name: no /$want/ in: $out"; fails=$((fails + 1)); fi
 }
 finish() {
-  check "no plugin errors" "^0$" sh -c "grep -E 'level=(ERROR|WARN)' $dir/log | grep -vc 'no task nope'; true"
+  check "no plugin errors" "^0$" sh -c "grep -E 'level=(ERROR|WARN)' $dir/log | grep -vcE 'no task (nope|tab:)'; true"
   [ -n "${KEEP:-}" ] && screen
   [ $fails = 0 ] || { grep 'plugin=board' "$dir/log" | grep -v ' INFO  plugin' | cut -c1-400 | tail; echo "$1: $fails failed"; exit 1; }
   echo "$1: all passed"; exit
@@ -251,6 +252,26 @@ key enter; check "a long first line is cut for the title only" "word300" cat "$d
 m archive '{"slug":"a-tree-world"}' > /dev/null; m archive '{"slug":"word1-word2-word3-word4-word5-word6-word"}' > /dev/null
 m open '{"slug":"extended"}' > /dev/null; r api call server.plugin_restart '{"name":"board"}' > /dev/null
 check "page survives a plugin restart" "Test / extended" screen
+key esc
+check "tabs are in the header" "^ ?Test   Tasks   Recap  +[0-9]" screen
+key tab; check "tab shows the next one, still empty" "Nothing here yet" screen
+printf '## Paint the hall\nWaits for the color.\n\n### Details\nhidden tail\n' > "$dir/recap.md"
+check "it shows once it is written" "Waits for the color" screen
+check "with its age in the header" "Recap 0m" screen
+check "and its details folded" "▸ Details" screen
+check "a tab has no task's keys" "^0$" sh -c "echo \"\$1\" | tail -1 | grep -cE 'archive|write to it|start'" sh "$(screen)"
+key x x s a; check "and they do nothing" "Waits for the color" screen
+once "nor do the methods for tasks" "no task tab:Recap" m archive '{"slug":"tab:Recap"}'
+key d; check "d opens its details" "hidden tail" screen; key d
+for _ in $(seq 200); do echo word; done >> "$dir/recap.md"; m refresh > /dev/null
+check "longer than its minutes is a warning" "recap.md takes about 2 min to read, the limit is 1" m page '{"slug":"tab:Recap"}'
+marked() { screen | grep '▌' | head -1; }
+key tab; check "tab again is the list, at the same task" "▌ .*From outside" marked
+m open '{"slug":"tab:Recap"}' > /dev/null; check "a method opens it" "Waits for the color" screen
+key esc; check "esc is the list too" "▌ .*From outside" marked
+r send -s "$s" -b "$B" $'\e[<0;19;1M\e[<0;19;1m'; check "a click in the header opens it" "Waits for the color" screen
+r send -s "$s" -b "$B" $'\e[<0;11;1M\e[<0;11;1m'; check "and the list" "▌ .*From outside" marked
+m open '{"slug":"extended"}' > /dev/null
 key x x
 check "archived" "^absent$" sh -c "ls -A $dir/tasks/extended | grep -q archived && echo absent"
 finish board
