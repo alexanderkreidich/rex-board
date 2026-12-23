@@ -6,6 +6,7 @@ rex.plugin{ name = "work", module = "board", settings = {
     default = { "claude", "Read {dir}/task.md and do it. Keep {dir}/status.md current. Write result.md as {guide} says." },
     codex = { "codex", "Read {dir}/task.md and do it. Keep {dir}/status.md current. Write result.md as {guide} says." },
   },
+  resume = { default = { "claude", "--continue", "{message}" }, codex = { "codex", "resume", "--last", "{message}" } },
   keys = {
     { key = "p", title = "PR", open = "{status.pr}" },
     { key = "m", title = "merge", run = { "gh", "pr", "merge", "--auto", "{status.pr}" } },

@@ -35,7 +35,8 @@ local DEFAULTS = {
     { title = "Status", file = "status.md", fold = true },
   },
   tabs = {}, -- pages beside the list: { title = "Recap", file = "~/work/recap.md", minutes = 2 }, warned about when longer.
-    -- With `answer = { "my-tool", "{question}", "{answer}" }` its questions are answered on it
+    -- With `answer = { "my-tool", "{question}", "{answer}" }` its questions are answered on it. `write`, the same kind of
+    -- command, gets the answers in your own words instead
   folds = { "details", "technical", "evidence", "log", "checklist", "(answered", "(closed", "Технические", "Детали", "Подробности" }, -- sections folded by how their heading starts
   minutes = 5, -- the longest result.md may take to read, folded parts too; the `page` method warns above it
   width = 120, -- the board's column, in the middle of a wider pane
@@ -46,6 +47,9 @@ local DEFAULTS = {
       .. "needs-input, done, failed) and `step`, one short line. Questions go to questions.md, the outcome to result.md: "
       .. "write both as {guide} says." },
   },
+  resume = { -- by the same names: opens the last session the agent had in the task's folder. The argument with {message} is left
+    -- out when there is nothing to say
+    default = { "claude", "--continue", "{message}" } },
   message = "Read {file} and do what it says.", -- typed into the worker's tab when you write to it
   keys = {}, -- { key = "p", title = "PR", open = "{status.pr}" } or { key = "m", title = "merge", run = { "gh", … } }
   hooks = {}, -- { state = "done", run = { "say", "{title}" } }; without `state`, on every change
@@ -54,6 +58,7 @@ local DEFAULTS = {
 local config = {}
 for k, v in pairs(DEFAULTS) do config[k] = v end
 for k, v in pairs(rex.settings or {}) do config[k] = v end
+if (rex.settings or {}).workers and not rex.settings.resume then config.resume = {} end -- how your own workers resume is yours to say
 assert(config.dir, "board: settings.dir, the folder of tasks, is required")
 config.dir = config.dir:gsub("^~", HOME):gsub("/$", "")
 config.guide = config.guide:gsub("^~", HOME)
@@ -64,7 +69,7 @@ local blocks, by_slug, known, problem, loading, loaded = {}, {}, {}, nil, false,
 local tabs = {} -- in the settings' order, and by slug, "tab:TITLE". A tab is drawn as a task's page is, but nothing can be done to it
 for i, x in ipairs(config.tabs) do
   local file = x.file:gsub("^~", HOME)
-  tabs[i] = { slug = "tab:" .. x.title, title = x.title, minutes = x.minutes, answer = x.answer, file = file, dir = file:match("^(.*)/"), stamp = "" }
+  tabs[i] = { slug = "tab:" .. x.title, title = x.title, minutes = x.minutes, answer = x.answer, write = x.write, file = file, dir = file:match("^(.*)/"), stamp = "" }
   tabs[tabs[i].slug] = tabs[i]
 end
 board.blocks = blocks -- the open boards, as keys
@@ -173,7 +178,8 @@ end
 local function redraw() for b in pairs(blocks) do b:redraw() end end
 
 local function run_command(argv, task, b, from)
-  local r, err = rex.exec(argv, { cwd = task and task.dir, timeout = 600, env = { PATH = rex.exec.login_path(), REX_BLOCK = from or b.id } })
+  local r, err = rex.exec(argv, { cwd = task and task.dir, timeout = 600, 
+    env = { PATH = rex.exec.login_path(), REX_BLOCK = from or b.id, REX_SESSION = false } }) -- the server may have one, of whoever started it
   if r and r.ok then return true, (r.stdout:match("([^\n]+)%s*$")) or "done" end
   return false, argv[1] .. ": " .. (err or r.stderr:match("([^\n]+)%s*$") or "exit " .. tostring(r.code))
 end
@@ -265,19 +271,9 @@ function board.new(b, text)
   return true, "saved", slug
 end
 
-function board.go(b, task)
-  if not task.live then return false, "its tab isn't open in this session" end
-  local r, err = rex.session.focus_block{ block_id = task.run.block }
-  return r ~= nil, r and "" or err
-end
-
-function board.start(b, task)
+local function launch(b, task, name, argv, focus)
   if rex.time.monotonic() - b.cache.born < 1 then return false, "the board is still starting, try again in a second" end -- a new block's first save, as above
-  if task.live then return board.go(b, task) end
-  local name = task.task.worker or "default"
-  local argv = config.workers[name] and fill_all(config.workers[name], task)
-  if not argv then return false, "no worker `" .. name .. "` in the settings" end
-  local r, err = rex.session.new_window{ window_label = task.slug:sub(1, 100), focus = false, layout = { block = {
+  local r, err = rex.session.new_window{ window_label = task.slug:sub(1, 100), focus = focus, layout = { block = {
     flavor = "com.superlogical.terminal.shell", label = task.slug:sub(1, 100),
     options = { command = argv, cwd = (task.task.cwd or config.cwd or task.dir):gsub("^~", HOME) } } } }
   if not r then return false, err end
@@ -285,6 +281,64 @@ function board.start(b, task)
   write(task.dir .. "/run.json", rex.json.encode{ block = r.block_ids[1], window_id = r.window_id, worker = name, at = os.time() })
   refresh(b)
   return true, "started"
+end
+
+-- The lead: the agent that runs the others, any block of this session. What you write on a tab goes to it, unless the tab has a
+-- command for that. It is in the folder's .lead, so other tools can read it.
+local function lead()
+  local ok, x = pcall(rex.json.decode, read(config.dir .. "/.lead"))
+  return ok and type(x) == "table" and x.block and x or nil
+end
+
+function board.set_lead(b, block)
+  local x = rex.session.list_blocks{} or { blocks = {} }
+  for _, y in ipairs(x.blocks) do
+    if #block > 5 and y.block_id:sub(-#block) == block then
+      write(config.dir .. "/.lead", rex.json.encode{ block = y.block_id, label = y.label })
+      refresh(b)
+      return true, "the lead is " .. (y.label or "") .. " " .. y.block_id
+    end
+  end
+  return false, "no block " .. block .. " in this session"
+end
+
+function board.tell(b, text) -- to the lead: a file, and a line that points at it
+  local to = lead()
+  if not to then return false, "no lead yet: rex block call -b BLOCK lead '{\"block\":\"…\"}'" end
+  if not alive[to.block] then return false, "the lead's tab is gone: choose it again" end
+  local file = ("%s/.inbox/%s.md"):format(config.dir, os.date("!%Y%m%d-%H%M%S"))
+  local r = rex.exec{ "mkdir", "-p", config.dir .. "/.inbox" }
+  if not (r and r.ok) then return false, "can't write to " .. config.dir .. "/.inbox" end
+  write(file, text .. "\n")
+  local ok, err = rex.block(to.block):input{ parts = { { paste = fill(config.message, {}, { file = file }) }, { key = "enter" } } }
+  return ok ~= nil, ok and "sent to " .. (to.label or "the lead") or "not typed: " .. tostring(err)
+end
+
+-- Opens a closed worker's tab with the session it had, whatever agent it is: only the settings know how.
+function board.reopen(b, task, message)
+  local name, argv = task.run.worker or "default", {}
+  for _, x in ipairs(config.resume[name] or {}) do
+    if message or not x:find("{message}", 1, true) then argv[#argv + 1] = x end
+  end
+  if #argv == 0 then return false, "the settings have no `resume` for worker `" .. name .. "`; s starts it anew" end
+  return launch(b, task, name, fill_all(argv, task, { message = message }), not message)
+end
+
+function board.go(b, task)
+  if not task.live then
+    if not task.run.block then return false, "no worker has started on it; s starts one" end
+    return board.reopen(b, task)
+  end
+  local r, err = rex.session.focus_block{ block_id = task.run.block }
+  return r ~= nil, r and "" or err
+end
+
+function board.start(b, task)
+  if task.live then return board.go(b, task) end
+  local name = task.task.worker or "default"
+  local argv = config.workers[name] and fill_all(config.workers[name], task)
+  if not argv then return false, "no worker `" .. name .. "` in the settings" end
+  return launch(b, task, name, argv, false)
 end
 
 function board.send(b, task, text)
@@ -296,7 +350,9 @@ function board.send(b, task, text)
   write(file, text .. "\n")
   if not task.live then
     if not task.run.block then return true, "saved to its inbox; no worker has started on it" end
-    local ok, err = board.start(b, task) -- its command reads the inbox
+    local ok, err
+    if config.resume[task.run.worker or "default"] then ok, err = board.reopen(b, task, fill(config.message, task, { file = file }))
+    else ok, err = board.start(b, task) end -- its command reads the inbox
     return ok, ok and "sent, its worker is starting again" or "saved to its inbox, but no worker started: " .. tostring(err)
   end
   local ok, err = rex.block(task.run.block):input{ parts = { { paste = fill(config.message, task, { file = file }) }, { key = "enter" } } }
@@ -526,7 +582,24 @@ local function page_lines(t, w, open, choice, page)
     local _, text = front(read(t.file))
     if not t.at then lines[2] = { row = { { "Nothing here yet: no " .. t.file, "dim" } } } end
     limit(t.file:match("[^/]+$"), text, t.minutes or config.minutes)
-    add(text, t.answer and choice)
+    if not (t.answer or lead()) then add(text) return page end
+    add(text, choice)
+    for i = #lines, 1, -1 do -- under each question's answers, or its last line, a place for your own words
+      local asks, last, own = lines[i].asks, i, true
+      local text = asks and (page.sent or {})[asks]
+      for j = i + 1, asks and #lines or 0 do
+        local l = lines[j]
+        if l.asks or l.fold or l.anchor then break end
+        local x = page.numbers[l.number or 0]
+        if x and x.question == asks then own = own and x.option ~= text end
+        if #l.row > 0 then last = j end
+      end
+      if asks then
+        page.numbers[#page.numbers + 1] = { question = asks, own = true }
+        table.insert(lines, last + 1, { number = #page.numbers, row = own and text and { { "  ✓ ", "green" }, { fit(text:gsub("%s+", " "), w - 4), "" } }
+          or { { "  ✎ write your own", "dim" } } })
+      end
+    end
     return page
   end
   local color = config.groups[t.group].color or "dim"
@@ -590,18 +663,33 @@ local function toggle(b, t, key, open)
   b.state.folds = folds
 end
 
+local function mark(page, l) -- what a line is, wherever it stands: a heading, a question or an answer
+  local x = l and page.numbers[l.number or 0]
+  return l and (l.fold or l.asks or x and x.question and x.question .. "\n" .. (x.option or ""))
+end
+
 local function page_of(b, t, w) -- drawn again only when its files, the width or the folds change
   local pick, sent = b.cache.pick, (b.state.sent or {})[t.slug] or {}
   local key = table.concat({ t.slug, t.stamp, w, tostring(b.state.open), rex.json.encode((b.state.folds or {})[t.slug] or {}), age(t.at), pick and pick.question .. pick.option or "", rex.json.encode(sent), b.cache.height }, "|")
   if b.cache.page_key ~= key then
     b.cache.page_key = key
-    local page = { pictures = {}, sent = sent }
+    local page, old, at = { pictures = {}, sent = sent }, b.cache.page, b.cache.focus
     page.show = show(b, page)
     b.cache.page = page_lines(t, w, function(key, default) return is_open(b, t, key, default) end, function(x)
       if pick and pick.question == x.question and pick.option == x.option then return "picked" end
       return sent[x.question] == x.option and "sent" or nil
     end, page)
     if page.waits then b:after(0, function() load_pictures(b) end) end
+    local was, held = at and old and mark(old, old.lines[at]), false
+    for i, l in ipairs(was and page.lines or {}) do
+      if mark(page, l) == was then
+        b.cache.top, at = (b.cache.top or 0) + i - at, i -- the cursor stays on its line, and where it was on the screen
+        break
+      end
+    end
+    b.cache.focus = page.lines[at or 0] and at
+    for _, x in ipairs(page.numbers) do held = held or pick and x.question == pick.question and x.option == pick.option end
+    if not held then b.cache.pick = nil end -- its question is gone, or folded away
   end
   return b.cache.page
 end
@@ -620,7 +708,7 @@ end
 
 local function other_choice(b, line) -- a numbered line that isn't the answer already picked or sent
   local x, pick = line.number and b.cache.page.numbers[line.number], b.cache.pick
-  if x and x.question and ((b.state.sent or {})[b.state.at] or {})[x.question] == x.option then return false end
+  if x and x.option and ((b.state.sent or {})[b.state.at] or {})[x.question] == x.option then return false end
   return x and not (pick and pick.question == x.question and pick.option == x.option)
 end
 
@@ -640,7 +728,7 @@ local function hints(b, t)
   local here = b.state.page and b.cache.page and b.cache.page.lines[b.cache.focus or 0] or {}
   if b.state.page and b.cache.pick and not other_choice(b, here) then return { { "enter", "send: " .. b.cache.pick.option }, { "esc", "cancel" } } end
   if b.state.page and b.cache.page then
-    local function what(x) return x.question and "choose" or x.caption and "view" or "open file" end
+    local function what(x) return x.own and "write" or x.question and "choose" or x.caption and "view" or "open file" end
     if other_choice(b, here) then
       table.insert(out, 1, { "enter", what(b.cache.page.numbers[here.number]) })
       if here.app then table.insert(out, 2, { "o", "open in its app" }) end
@@ -650,8 +738,8 @@ local function hints(b, t)
       if i <= 9 then first[what(x)], last[what(x)] = first[what(x)] or i, i end
     end
     local tab = not t and tabs[b.state.at or ""]
-    if tab and tab.answer then
-      if question_at(b) then table.insert(out, 1, { "a", "own words" }) end
+    if tab and (tab.answer or lead()) then
+      if question_at(b) then table.insert(out, 1, { "a", "own words" }) elseif lead() then table.insert(out, 1, { "a", "write to the lead" }) end
       for _, l in ipairs(b.cache.page.lines) do if l.nth and l.nth <= 9 then first.question, last.question = first.question or l.nth, l.nth end end
     end
     for _, k in ipairs{ "question", "choose", "view", "open file" } do
@@ -661,7 +749,8 @@ local function hints(b, t)
     end
   end
   if t then
-    out[#out + 1] = t.live and { "t", "its tab" } or { "s", "start" }
+    if t.run.block then out[#out + 1] = { "t", t.live and "its tab" or "open its tab" } end
+    if not t.live then out[#out + 1] = { "s", "start" } end
     out[#out + 1] = { "a", (t.live or not t.run.block) and "write to it" or "write and start it" }
     for _, k in ipairs(own_keys(t)) do out[#out + 1] = { k.key, k.title } end
     out[#out + 1] = { "x", "archive" }
@@ -892,12 +981,15 @@ local function open_file(b, t, path)
   return r ~= nil, r and "opening it through a new tab" or err
 end
 
-local function answer(b, t, question, text) -- a task's goes to its worker, a tab's to the command in the settings
+local function answer(b, t, question, text, own) -- a task's goes to its worker, a tab's to the command in the settings
   local ok, note
-  if t.answer then
+  local command = own and t.write or t.answer
+  if tabs[t.slug] and not command then
+    ok, note = board.tell(b, text .. "\n\n" .. (question ~= t.title and 'The answer to "' .. question .. '" on ' or "About ") .. t.file)
+  elseif command then
     b.cache.note, b.cache.bad = "sending …", false
     b:redraw()
-    ok, note = run_command(fill_all(t.answer, t, { question = question, answer = text }), t, b)
+    ok, note = run_command(fill_all(command, t, { question = question, answer = text }), t, b)
   else ok, note = board.send(b, t, 'Answer to "' .. question .. '": ' .. text) end
   if ok then
     local sent = b.state.sent or {}
@@ -912,6 +1004,11 @@ local function send_pick(b, t)
   local x = b.cache.pick
   b.cache.pick = nil -- first, so a second enter can't send it twice
   if not act(b, answer, t, x.question, x.option) then b.cache.pick = x end
+end
+
+local function write_own(b, t, question)
+  b.cache.pick = nil
+  compose(b, question, "send", function(_, text) return answer(b, t, question, text, true) end)
 end
 
 local function to_question(b, t, n) -- on a tab: goes to question n, its recommended answer picked
@@ -948,6 +1045,7 @@ local function use_number(b, t, n, app) -- picks an answer (enter sends it), vie
   local x = b.cache.page and b.cache.page.numbers[n]
   if not x then return end
   for i, l in ipairs(b.cache.page.lines) do if l.number == n and not l.skip then b.cache.focus = i break end end
+  if x.own then return write_own(b, t, x.question) end
   if x.caption and not app then return act(b, view, x) end
   if x.file then
     b.cache.note, b.cache.bad = "opening " .. x.file:match("[^/]+$") .. " …", false
@@ -1001,9 +1099,9 @@ local function board_key(b, e)
       elseif l.fold then toggle(b, page, l.fold, not l.folded) end
     end
   elseif st.page and key:find("^[1-9]$") then (t and use_number or to_question)(b, page, tonumber(key))
-  elseif key == "a" and not t and page.answer then
-    local asks = question_at(b)
-    if asks then compose(b, asks, "send", function(_, text) return answer(b, page, asks, text) end)
+  elseif key == "a" and not t and page and (page.answer or lead()) then
+    local asks = question_at(b) or not page.write and lead() and page.title
+    if asks then write_own(b, page, asks)
     else b.cache.note, b.cache.bad = "go to a question first, with its number or ↑↓", false end
   elseif key == "o" and st.page and b.cache.page and (b.cache.page.lines[b.cache.focus or 0] or {}).app then
     use_number(b, page, b.cache.page.lines[b.cache.focus].number, true)
@@ -1147,6 +1245,14 @@ rex.block_type{
       for i, l in ipairs(p.lines) do rows[i] = l.row or {} end
       return { page = markdown.plain(rows), warnings = rex.json.array(p.warnings) }
     end },
+    lead = { description = "The agent that gets what you write on a tab; with `block`, an ID or its end, makes it that one", args = { block = "string?" },
+      run = function(b, a)
+        if a.block then
+          local ok, note = board.set_lead(b, a.block)
+          if not ok then error(note, 0) end
+        end
+        return lead() or {}
+      end },
     start = task_method("Start its worker in a new tab", {}, board.start),
     send = task_method("Write to its inbox and tell its worker", { text = "string" }, function(b, t, a) return board.send(b, t, a.text) end),
     archive = task_method("Take it off the board", {}, board.archive),
