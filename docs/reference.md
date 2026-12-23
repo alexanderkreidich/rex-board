@@ -22,7 +22,7 @@ All but `dir` are optional. A setting replaces its default whole; the defaults a
 | --- | --- |
 | `dir` | the folder of tasks |
 | `id`, `title` | the block type is `board.ID.tasks`; the title is on screen |
-| `groups` | the list's groups: `title`, `states`, `glyph`, `color`, `show` (fold after N), `live` (say when the tab is gone) |
+| `groups` | the list's groups: `title`, `states`, `glyph`, `color`, `show` (fold after N), `live` (its tasks need an open tab), `gone` (where they go without one) |
 | `page` | a task's page, part by part: `title`, `file`, `states`, `color`, `fold` (starts folded), `steps` (only its `- [x]` lines, as a list), `step` (the step from `status.md`) |
 | `tabs` | pages beside the list, for what isn't one task, such as a recap an agent keeps: `title`, `file`, `minutes` (its own reading limit), `answer` (the command that gets an answer, [below](#questions-on-a-tab)). Their names are in the header |
 | `folds` | how the headings of folded sections start |

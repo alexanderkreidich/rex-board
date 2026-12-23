@@ -145,6 +145,21 @@ check "own key ran with the PR" "opened https://example.com/1" screen
 key z
 check "extension key" "zed paint-the-door" screen
 r api call -s "$s" session.close_window "{\"window_id\":\"$(grep -oE 'window:[0-9a-f-]+' "$dir/tasks/paint-the-door/run.json")\"}" > /dev/null; sleep 1.5
+mkdir "$dir/tasks/halted"; printf '# Halted\n' > "$dir/tasks/halted/task.md" # its worker's tab is gone
+printf -- '---\nstate: working\nstep: sanding\n---\n' > "$dir/tasks/halted/status.md"; echo '{"block":"block:gone"}' > "$dir/tasks/halted/run.json"
+key escape; sleep 1.5
+check "no tab: not in progress" "Stopped  1" screen
+check "and where it stopped" "■ Halted +sanding" screen
+check "nothing is in progress" "^0$" sh -c "echo \"\$1\" | grep -c 'In progress'" sh "$(screen)"
+m page '{"slug":"halted"}' > /dev/null; m open '{"slug":"halted"}' > /dev/null
+check "a message says it starts it" "a write and start it" screen
+key a; r send -s "$s" -b "$B" "go on"; key enter
+check "a message starts a closed worker" "its worker is starting again" screen
+check "the message is in its inbox" "^go on$" cat "$dir/tasks/halted/inbox/001-message.md"
+check "a new tab is its worker" "Needs you  1" sh -c "sleep 1; $(declare -f r screen key); dir=$dir s=$s B=$B; key escape; screen"
+m archive '{"slug":"halted"}' > /dev/null
+r api call -s "$s" session.close_window "{\"window_id\":\"$(grep -oE 'window:[0-9a-f-]+' "$dir/tasks/halted/run.json")\"}" > /dev/null
+m open '{"slug":"paint-the-door"}' > /dev/null
 page() { m page '{"slug":"paint-the-door","width":60}'; }
 cat > "$dir/tasks/paint-the-door/result.md" <<'R'
 **Bold** and ==marked==, see ![the door](door.png).

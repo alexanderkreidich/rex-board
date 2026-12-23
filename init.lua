@@ -20,7 +20,8 @@ local DEFAULTS = {
   every = 4, -- seconds between reads of the folder
   groups = { -- the list, top to bottom. A state no group names goes to the first group without `states`.
     { title = "Needs you", states = { "needs-input", "failed" }, glyph = "?", color = "yellow" },
-    { title = "In progress", glyph = "●", color = "cyan", live = true }, -- live: says so when the worker's tab is gone
+    { title = "Stopped", glyph = "■", color = "yellow", gone = true }, -- gone: the tasks of a `live` group whose worker has no tab
+    { title = "In progress", glyph = "●", color = "cyan", live = true },
     { title = "To do", states = { "todo" }, glyph = "○" },
     { title = "Done", states = { "done" }, glyph = "✓", color = "green", show = 5 },
   },
@@ -41,7 +42,7 @@ local DEFAULTS = {
   picture = 12, -- the most rows a picture's preview may take, and never over 0.6 of the pane; 0 leaves only its buttons
   guide = HERE .. "/REPORT.md", -- how a worker writes for the page; {guide} in a command
   workers = { -- `worker: NAME` in task.md picks one
-    default = { "claude", "Read {dir}/task.md and do it. Keep {dir}/status.md current: front matter `state` (working, "
+    default = { "claude", "Read {dir}/task.md, and what is in {dir}/inbox, and do it. Keep {dir}/status.md current: front matter `state` (working, "
       .. "needs-input, done, failed) and `step`, one short line. Questions go to questions.md, the outcome to result.md: "
       .. "write both as {guide} says." },
   },
@@ -129,10 +130,13 @@ local function group_of(state)
   local rest
   for i, g in ipairs(config.groups) do
     if has(g.states, state) then return i end
-    if not g.states then rest = rest or i end
+    if not g.states and not g.gone then rest = rest or i end
   end
   return rest or #config.groups
 end
+
+local gone -- the group of stopped tasks, if there is one
+for i, g in ipairs(config.groups) do if g.gone then gone = i end end
 
 -- ---------- tasks ----------
 
@@ -141,7 +145,7 @@ shift
 case $(uname) in Linux) set -- -c '%Y %n' "$@";; *) set -- -f '%m %N' "$@";; esac
 stat "$@" */*.md */run.json */.archived 2>/dev/null; true]]
 
-local function load_task(slug, times, alive)
+local function load_task(slug, times, alive, probed)
   local old, dir = by_slug[slug], config.dir .. "/" .. slug
   local stamp = {}
   for file, time in pairs(times) do stamp[#stamp + 1] = file .. time end
@@ -158,9 +162,11 @@ local function load_task(slug, times, alive)
       title = task.name or body:match("^%s*#%s+([^\n]+)") or body:match("\n#%s+([^\n]+)") or slug,
       at = times["status.md"] or times["task.md"] }
     t.state = t.status.state or (run.block and "starting") or "todo"
-    t.group = group_of(t.state)
+    t.home = group_of(t.state)
   end
   t.live = alive[t.run.block or ""] or false
+  local fresh = (times["run.json"] or 0) >= probed -- its tab is newer than the last look at Rex
+  t.group = gone and config.groups[t.home].live and not t.live and not fresh and gone or t.home
   return t
 end
 
@@ -186,10 +192,11 @@ end
 
 -- `probe` also asks which Rex tabs are open. Only the timer does, before anything else: Rex saves the layout after each change
 -- and waits for a block that is in a call, so a session call late in a long one stops both for 10 s (1.1.0-preview.2).
-local alive = {}
+local alive, probed = {}, 0
 local function refresh(b, probe)
   if loading then return end
   loading = true
+  local asked = os.time()
   local listed = probe and rex.session.list_blocks{}
   local argv = { "sh", "-c", STAT, "sh", config.dir }
   for _, x in ipairs(tabs) do argv[#argv + 1] = x.file end
@@ -201,7 +208,7 @@ local function refresh(b, probe)
   end
   local files, tasks, slugs = {}, {}, {}
   if listed then
-    alive, b.cache.terminal = {}, nil
+    alive, probed, b.cache.terminal = {}, asked, nil
     for _, x in ipairs(listed.blocks) do
       alive[x.block_id] = true
       if x.creator_name == "com.superlogical.terminal" then b.cache.terminal = b.cache.terminal or x.block_id end
@@ -217,7 +224,7 @@ local function refresh(b, probe)
   end
   for slug, times in pairs(files) do
     if times["task.md"] and not times[".archived"] then
-      local t = load_task(slug, times, alive)
+      local t = load_task(slug, times, alive, probed)
       if board.decorate then board.decorate(t) end
       tasks[#tasks + 1], slugs[slug] = t, t
     end
@@ -287,7 +294,11 @@ function board.send(b, task, text)
   for x in r.stdout:gmatch("[^\n]+") do n = math.max(n, (tonumber(x:match("^(%d+)")) or 0) + 1) end
   local file = ("%s/%03d-message.md"):format(inbox, n)
   write(file, text .. "\n")
-  if not task.live then return true, "saved to its inbox; its tab isn't open, so it wasn't told" end
+  if not task.live then
+    if not task.run.block then return true, "saved to its inbox; no worker has started on it" end
+    local ok, err = board.start(b, task) -- its command reads the inbox
+    return ok, ok and "sent, its worker is starting again" or "saved to its inbox, but no worker started: " .. tostring(err)
+  end
   local ok, err = rex.block(task.run.block):input{ parts = { { paste = fill(config.message, task, { file = file }) }, { key = "enter" } } }
   return ok ~= nil, ok and "sent" or "saved to its inbox, not typed: " .. tostring(err)
 end
@@ -651,7 +662,7 @@ local function hints(b, t)
   end
   if t then
     out[#out + 1] = t.live and { "t", "its tab" } or { "s", "start" }
-    out[#out + 1] = { "a", "write to it" }
+    out[#out + 1] = { "a", (t.live or not t.run.block) and "write to it" or "write and start it" }
     for _, k in ipairs(own_keys(t)) do out[#out + 1] = { k.key, k.title } end
     out[#out + 1] = { "x", "archive" }
   end
@@ -999,7 +1010,7 @@ local function board_key(b, e)
   elseif not t then return -- the rest is for a task
   elseif key == "s" then
     if t.state ~= "todo" and not t.live and sure ~= "s" .. t.slug then
-      b.cache.sure, b.cache.note, b.cache.bad = "s" .. t.slug, "s again to start a new worker on it", false
+      b.cache.sure, b.cache.note, b.cache.bad = "s" .. t.slug, "s again to start its worker again", false
       return
     end
     act(b, board.start, t)

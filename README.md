@@ -34,6 +34,8 @@ there. `o` opens the file in its own app on your computer, also when the board r
 An agent that needs you puts its question and options at the top. Press the number, then `enter`: the answer lands in the
 agent's inbox and its tab.
 
+`a` writes to an agent in your own words. A task whose tab is gone waits under Stopped: write to it, or press `s`, and it starts again.
+
 ## Install
 
 Needs Rex 1.1.0-preview.2 or later. Its Lua block API is experimental, so a Rex update can break the board. Tested on macOS; Linux is meant to
