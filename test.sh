@@ -18,6 +18,10 @@ printf -- '---\nstate: done\nstep: painted\npr: https://example.com/1\n---\n' > 
 cp "$1"/inbox/001-message.md "$1/result.md"
 sleep 60
 W
+cat > "$dir/answer.sh" <<'W'
+[ "$2" = no ] && { echo "nobody listens" >&2; exit 1; }
+echo "$1 = $2" >> "$(dirname "$0")/answers"; echo "told them"
+W
 cat > "$dir/rex/extra.lua" <<'L'
 return function(board)
   board.decorate = function(t) if t.slug == "extended" then t.badge = "BADGE" end end
@@ -27,6 +31,7 @@ end
 L
 cat > "$dir/rex/init.lua" <<L
 rex.plugin{ name = "board", module = "board", settings = { title = "Test", dir = "$dir/tasks", every = 1, extend = "extra",
+  tabs = { { title = "Recap", file = "$dir/recap.md", minutes = 1, answer = { "sh", "$dir/answer.sh", "{question}", "{answer}" } } },
   workers = { default = { "sh", "$dir/worker.sh", "{dir}" } },
   keys = { { key = "p", title = "PR", run = { "sh", "-c", "echo opened \$1", "sh", "{status.pr}" } } },
   hooks = { { state = "done", run = { "sh", "-c", "echo \$1 >> $dir/hook", "sh", "{slug}" } } } } }
@@ -58,7 +63,7 @@ once() { # check a call that must not be repeated
   if grep -qE -- "$want" <<< "$out"; then echo "ok   $name"; else echo "FAIL $name: no /$want/ in: $out"; fails=$((fails + 1)); fi
 }
 finish() {
-  check "no plugin errors" "^0$" sh -c "grep -E 'level=(ERROR|WARN)' $dir/log | grep -vc 'no task nope'; true"
+  check "no plugin errors" "^0$" sh -c "grep -E 'level=(ERROR|WARN)' $dir/log | grep -vcE 'no task (nope|tab:)'; true"
   [ -n "${KEEP:-}" ] && screen
   [ $fails = 0 ] || { grep 'plugin=board' "$dir/log" | grep -v ' INFO  plugin' | cut -c1-400 | tail; echo "$1: $fails failed"; exit 1; }
   echo "$1: all passed"; exit
@@ -251,6 +256,48 @@ key enter; check "a long first line is cut for the title only" "word300" cat "$d
 m archive '{"slug":"a-tree-world"}' > /dev/null; m archive '{"slug":"word1-word2-word3-word4-word5-word6-word"}' > /dev/null
 m open '{"slug":"extended"}' > /dev/null; r api call server.plugin_restart '{"name":"board"}' > /dev/null
 check "page survives a plugin restart" "Test / extended" screen
+key esc
+check "tabs are in the header" "^ ?Test   Tasks   Recap  +[0-9]" screen
+key tab; check "tab shows the next one, still empty" "Nothing here yet" screen
+printf '## Paint the hall\nWaits for the color.\n\n### Details\nhidden tail\n' > "$dir/recap.md"
+check "it shows once it is written" "Waits for the color" screen
+check "with its age in the header" "Recap 0m" screen
+check "and its details folded" "▸ Details" screen
+check "a tab has no task's keys" "^0$" sh -c "echo \"\$1\" | tail -1 | grep -cE 'archive|write to it|start'" sh "$(screen)"
+key x x s a; check "and they do nothing" "Waits for the color" screen
+once "nor do the methods for tasks" "no task tab:Recap" m archive '{"slug":"tab:Recap"}'
+key d; check "d opens its details" "hidden tail" screen; key d
+for _ in $(seq 200); do echo word; done >> "$dir/recap.md"; m refresh > /dev/null
+check "longer than its minutes is a warning" "recap.md takes about 2 min to read, the limit is 1" m page '{"slug":"tab:Recap"}'
+marked() { screen | grep '▌' | head -1; }
+key tab; check "tab again is the list, at the same task" "▌ .*From outside" marked
+m open '{"slug":"tab:Recap"}' > /dev/null; check "a method opens it" "Waits for the color" screen
+key esc; check "esc is the list too" "▌ .*From outside" marked
+r send -s "$s" -b "$B" $'\e[<0;19;1M\e[<0;19;1m'; check "a click in the header opens it" "Waits for the color" screen
+r send -s "$s" -b "$B" $'\e[<0;11;1M\e[<0;11;1m'; check "and the list" "▌ .*From outside" marked
+{ printf '## Hall\n**1. Which color?**\nAdvice: blue.\nOptions: red · blue (recommended) · no\n\n## Doors\n### Front\n**2. When?**\nЛюбой день.\n\n**3. Как красить?**\n'
+  printf 'Варианты: кистью (рекомендую)'; for i in 2 3 4 5 6 7 8 9; do printf ' · way %s' $i; done; printf '\n\n## Other\nThe end.\n'; } > "$dir/recap.md"
+m refresh > /dev/null; m open '{"slug":"tab:Recap"}' > /dev/null; answers() { cat "$dir/answers" 2> /dev/null || echo none; }
+check "a tab's questions have options, their digits are free" "^ +○ red" screen
+check "and the footer says which digits go to them" "1-3 question" screen
+key 1; check "a digit goes to its question and picks the recommended answer" "▌ +◉ blue" marked
+check "which isn't sent yet" "^none$" answers
+key down enter; check "enter picks another" "▌ +◉ no" marked
+key enter; check "a refused answer says why" "nobody listens" screen
+check "and stays picked" "▌ +◉ no" marked
+key esc 1 enter; check "enter sends it to the tab's command" "^Which color\? = blue$" answers
+check "with its last line in the footer" "told them" screen
+check "the question is marked" "✓ 1. Which color" screen
+check "and its answer" "✓ blue" screen
+key 1; check "a digit doesn't pick for an answered one" "▌✓ 1. Which" marked
+click "$(row '▾ Front')"; click "$(row '▾ Doors')"; check "folded" "▸ Doors" screen
+key 3; check "a digit opens the sections its question is in" "▌ +◉ кистью" marked
+key esc; click "$(row 'way 9')"; check "a click picks an answer past the ninth on the page" "◉ way 9" screen
+key enter; check "it is sent as written" "^Как красить\? = way 9$" answers
+key 2; check "a question without options is gone to" "▌2. When" marked
+key down a m a y enter; check "a sends own words" "^When\? = may$" answers
+key a esc; for _ in $(seq 12); do key down; done; key a; check "outside a question it asks for one" "go to a question first" screen
+m open '{"slug":"extended"}' > /dev/null
 key x x
 check "archived" "^absent$" sh -c "ls -A $dir/tasks/extended | grep -q archived && echo absent"
 finish board

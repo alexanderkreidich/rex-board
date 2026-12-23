@@ -572,7 +572,7 @@ local function folded(title, folds)
   for _, f in ipairs(folds or {}) do if title:sub(1, #f) == f or title:lower():sub(1, #f) == f then return true end end
 end
 
--- opts: width; link(url, picture) -> hyperlink, number; choice(question, option) -> number, mark; folds; open(key, default) -> unfolded; warn(text);
+-- opts: width; link(url, picture) -> hyperlink, digit, place; choice(question, option) -> place, mark, digit; sent(question); folds; open(key, default) -> unfolded; warn(text);
 -- picture(hyperlink, caption, width) -> the rows that show it under its caption.
 -- A row that folds or unfolds a section has its key in `fold`.
 function M.render(text, opts)
@@ -702,11 +702,11 @@ function M.render(text, opts)
 
     elseif picture(line) then
       local url, caption = picture(line), line:match("%[([^%]]+)%]")
-      local link, number = ctx.link(url, true)
+      local link, number, place = ctx.link(url, true)
       local rows = link and opts.picture and opts.picture(link, caption or url, n)
       gap()
       for _, r in ipairs(wrap({ span("▣ " .. (caption or url), "magenta", link), span(not rows and number and " [" .. number .. "]" or "", "dim") }, n, 2)) do
-        r.skip, r.number = rows ~= nil, number -- the line cursor stops at its button only; a click opens it anywhere
+        r.skip, r.number = rows ~= nil, place -- the line cursor stops at its button only; a click opens it anywhere
         out[#out + 1] = r
       end
       add(out, rows or {})
@@ -731,14 +731,16 @@ function M.render(text, opts)
         whole = after or whole
       end
       local l = not mark and label(whole)
+      local nth, asks = whole:match("^%*%*(%d+)[.)]%s+([^*]+)%*%*$") -- a question of its own: **1. Ship it?**
+      if nth then out.question = asks end
       if l == "Options" or l == "Варианты" then -- one choice a line, the recommended one marked
         out[#out + 1] = { span(l, "bold") }
         local asked = out.question or ""
         for choice in (whole:sub(#l + 2) .. " · "):gmatch("%s*(.-)%s+·%s") do
           local best = choice:lower():find("recommended", 1, true) or choice:find("рекоменд", 1, true)
-          local number, mark = nil, nil -- mark: "picked" or "sent"
-          if opts.choice then number, mark = opts.choice(asked, choice) end
-          local head = { span("  " .. (number and number .. " " or ""), "bold"),
+          local number, mark, digit = nil, nil, nil -- mark: "picked" or "sent"
+          if opts.choice then number, mark, digit = opts.choice(asked, choice) end
+          local head = { span("  " .. (digit and digit .. " " or ""), "bold"),
             span(mark == "sent" and "✓ " or mark and "◉ " or "○ ", (mark or best) and "green" or "dim") }
           local hang = M.width(head)
           for _, r in ipairs(wrap(add(head, inline(choice, ctx, mark and "bold green" or best and "green" or "")), n, hang)) do
@@ -748,8 +750,11 @@ function M.render(text, opts)
         end
       else
         local spans = l and add({ span(l .. ":", "bold") }, inline(whole:sub(#l + 2), ctx)) or inline(whole, ctx)
+        if nth and opts.sent and opts.sent(asks) then head = { span("✓ ", "green") } end
         local hang = M.width(head) -- before `head` grows
-        add(out, wrap(add(head, spans), n, hang))
+        local rows = wrap(add(head, spans), n, hang)
+        if nth then rows[1].asks, rows[1].nth = asks, tonumber(nth) end
+        add(out, rows)
       end
     end
   end

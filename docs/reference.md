@@ -3,7 +3,7 @@
 ## Keys
 
 `↑↓` move, `enter` open, `esc` back, `n` new, `s` start its worker, `t` go to its tab, `a` write to it, `x` archive,
-`d` unfold a long group.
+`d` unfold a long group, `tab` the next tab, when the settings have any.
 
 On a task's page: `↑↓` go line by line, `tab` to the next part, `enter` folds and unfolds a part or picks the answer on the
 line, `d` unfolds all, `c` copies the page, `1`–`9`
@@ -24,6 +24,7 @@ All but `dir` are optional. A setting replaces its default whole; the defaults a
 | `id`, `title` | the block type is `board.ID.tasks`; the title is on screen |
 | `groups` | the list's groups: `title`, `states`, `glyph`, `color`, `show` (fold after N), `live` (say when the tab is gone) |
 | `page` | a task's page, part by part: `title`, `file`, `states`, `color`, `fold` (starts folded), `steps` (only its `- [x]` lines, as a list), `step` (the step from `status.md`) |
+| `tabs` | pages beside the list, for what isn't one task, such as a recap an agent keeps: `title`, `file`, `minutes` (its own reading limit), `answer` (the command that gets an answer, [below](#questions-on-a-tab)). Their names are in the header |
 | `folds` | how the headings of folded sections start |
 | `minutes` | how long `result.md` may take to read, 5 by default; `page` warns above it |
 | `width` | the board's widest, 120 columns by default; a wider pane has it in the middle |
@@ -40,6 +41,21 @@ All but `dir` are optional. A setting replaces its default whole; the defaults a
 Commands are lists, not shell lines. They can use `{dir}`, `{slug}`, `{title}`, `{state}`, `{task.X}`, `{status.X}` and
 `{run.X}`, `{guide}`, and hooks also `{previous}`. A key whose value is missing isn't offered: `{status.pr}` shows only with a PR.
 
+## Questions on a tab
+
+A tab with `answer = { "my-tool", "{question}", "{answer}" }` takes answers. A question is a numbered line in bold, its options as in
+`questions.md`:
+
+```markdown
+**1. Ship the retry button today?**
+Recommend: yes, it passed on the test shop.
+Options: yes, everyone (recommended) · wait for Monday
+```
+
+A digit goes to that question, also in a folded section, and picks the recommended answer; `enter` sends it. `↑↓` and `enter`, or a click,
+pick another; `a` writes your own words. The command gets the question without its number. Its last line of output shows in the
+footer; when it fails, the answer stays picked. An answered question has a `✓`.
+
 ## Automation through Rex
 
 ```sh
@@ -49,7 +65,7 @@ rex block call -b BLOCK start   '{"slug":"title"}'
 rex block call -b BLOCK send    '{"slug":"title","text":"Use the blue one"}'
 rex block call -b BLOCK open    '{"slug":"title"}'
 rex block call -b BLOCK archive '{"slug":"title"}'
-rex block call -b BLOCK page    '{"slug":"title","width":100}'   # the page as text, and warnings
+rex block call -b BLOCK page    '{"slug":"title","width":100}'   # the page as text, and warnings; tab:TITLE for a tab, also in `open`
 rex block call -b BLOCK preview '{"text":"| a | b |\n|---|---|"}'
 rex block call -b BLOCK guide
 rex block call -b BLOCK refresh
