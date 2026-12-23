@@ -33,7 +33,8 @@ local DEFAULTS = {
     { title = "Task", file = "task.md", fold = true },
     { title = "Status", file = "status.md", fold = true },
   },
-  tabs = {}, -- pages beside the list: { title = "Recap", file = "~/work/recap.md", minutes = 2 }, warned about when longer
+  tabs = {}, -- pages beside the list: { title = "Recap", file = "~/work/recap.md", minutes = 2 }, warned about when longer.
+    -- With `answer = { "my-tool", "{question}", "{answer}" }` its questions are answered on it
   folds = { "details", "technical", "evidence", "log", "checklist", "(answered", "(closed", "Технические", "Детали", "Подробности" }, -- sections folded by how their heading starts
   minutes = 5, -- the longest result.md may take to read, folded parts too; the `page` method warns above it
   width = 120, -- the board's column, in the middle of a wider pane
@@ -62,7 +63,7 @@ local blocks, by_slug, known, problem, loading, loaded = {}, {}, {}, nil, false,
 local tabs = {} -- in the settings' order, and by slug, "tab:TITLE". A tab is drawn as a task's page is, but nothing can be done to it
 for i, x in ipairs(config.tabs) do
   local file = x.file:gsub("^~", HOME)
-  tabs[i] = { slug = "tab:" .. x.title, title = x.title, minutes = x.minutes, file = file, dir = file:match("^(.*)/"), stamp = "" }
+  tabs[i] = { slug = "tab:" .. x.title, title = x.title, minutes = x.minutes, answer = x.answer, file = file, dir = file:match("^(.*)/"), stamp = "" }
   tabs[tabs[i].slug] = tabs[i]
 end
 board.blocks = blocks -- the open boards, as keys
@@ -208,7 +209,7 @@ local function refresh(b, probe)
   end
   for _, x in ipairs(tabs) do
     x.at = tonumber(("\n" .. r.stdout):match("\n(%d+) " .. x.file:gsub("%p", "%%%0") .. "\n"))
-    x.stamp = tostring(x.at)
+    x.stamp = read(x.file) -- its time alone misses a second write within a second
   end
   for time, slug, file in r.stdout:gmatch("%f[^%z\n](%d+) ([^\n/]+)/([^\n]+)") do
     files[slug] = files[slug] or {}
@@ -364,15 +365,19 @@ end
 -- A folder's Markdown for the page. `page` collects what its number keys do, and what couldn't be drawn; its
 -- `show(path, width)` gives a picture's or a video's rows, a note for its button, and why it can't be drawn.
 local function render(text, dir, w, open, page, choice, key)
+  local function digit(n) return n <= 9 and not page.tab and n or nil end -- on a tab the digits are its questions
   local function number(item)
     page.numbers[#page.numbers + 1] = item
-    return #page.numbers <= 9 and #page.numbers or nil
+    return #page.numbers
   end
   return markdown.render(text, { width = w, folds = config.folds, open = open, key = key,
     warn = function(x) page.warnings[#page.warnings + 1] = x end,
+    sent = page.sent and function(question) return page.sent[question] ~= nil end,
     choice = choice and function(question, option)
-      local item = { question = question, option = option:gsub("%s*%([^)]*[Rr]ecommended[^)]*%)", "") }
-      return number(item), choice(item)
+      local plain = option:gsub("%s*%([^)]*[Rr]ecommended[^)]*%)", ""):gsub("%s*%([^)]*рекоменд[^)]*%)", "")
+      local item = { question = question, option = plain, best = plain ~= option }
+      local n = number(item)
+      return n, choice(item), digit(n)
     end,
     link = function(url)
       if url:find("^%a[%w+.-]*:") or url:find("^#") then return url end
@@ -384,8 +389,9 @@ local function render(text, dir, w, open, page, choice, key)
         return nil
       end
       f:close()
-      for i, x in ipairs(page.numbers) do if x.file == path then return "file://" .. path, i <= 9 and i or nil end end
-      return "file://" .. path, number{ file = path }
+      for i, x in ipairs(page.numbers) do if x.file == path then return "file://" .. path, digit(i), i end end
+      local n = number{ file = path }
+      return "file://" .. path, digit(n), n
     end,
     picture = function(link, caption, width)
       local path, n = link:match("^file://(.+)$"), nil
@@ -401,7 +407,7 @@ local function render(text, dir, w, open, page, choice, key)
       end
       local button = "bg:bright_black fg:bright_white"
       out[#out + 1] = { app = 12, -- the column where its second button starts
-        { n <= 9 and n .. " " or "  ", "bold" }, { picture.is_video(path) and " ▶ Play " or " ▣ View ", button },
+        { digit(n) and n .. " " or "  ", "bold" }, { picture.is_video(path) and " ▶ Play " or " ▣ View ", button },
         { "  o ", "bold" }, { " ⧉  Open in app ", button }, { note and "  " .. note or "", "dim" } }
       for _, x in ipairs(out) do x.number, x.caption = n, "▣ " .. caption end
       return out
@@ -493,7 +499,8 @@ local function page_lines(t, w, open, choice, page)
   page.lines, page.numbers, page.warnings = lines, {}, {}
   local function add(text, choices, key)
     for _, r in ipairs(render(text, t.dir, w, open, page, choices, key)) do
-      lines[#lines + 1] = { row = r, anchor = r.heading, number = r.number, fold = r.fold, folded = r.folded, caption = r.caption, skip = r.skip, app = r.app }
+      lines[#lines + 1] = { row = r, anchor = r.heading, number = r.number, fold = r.fold, folded = r.folded, caption = r.caption, skip = r.skip, app = r.app,
+        asks = r.asks, nth = r.nth }
     end
   end
   local function limit(name, text, most)
@@ -504,10 +511,11 @@ local function page_lines(t, w, open, choice, page)
     end
   end
   if tabs[t.slug] then
+    page.tab = true
     local _, text = front(read(t.file))
     if not t.at then lines[2] = { row = { { "Nothing here yet: no " .. t.file, "dim" } } } end
     limit(t.file:match("[^/]+$"), text, t.minutes or config.minutes)
-    add(text)
+    add(text, t.answer and choice)
     return page
   end
   local color = config.groups[t.group].color or "dim"
@@ -576,7 +584,7 @@ local function page_of(b, t, w) -- drawn again only when its files, the width or
   local key = table.concat({ t.slug, t.stamp, w, tostring(b.state.open), rex.json.encode((b.state.folds or {})[t.slug] or {}), age(t.at), pick and pick.question .. pick.option or "", rex.json.encode(sent), b.cache.height }, "|")
   if b.cache.page_key ~= key then
     b.cache.page_key = key
-    local page = { pictures = {} }
+    local page = { pictures = {}, sent = sent }
     page.show = show(b, page)
     b.cache.page = page_lines(t, w, function(key, default) return is_open(b, t, key, default) end, function(x)
       if pick and pick.question == x.question and pick.option == x.option then return "picked" end
@@ -605,6 +613,13 @@ local function other_choice(b, line) -- a numbered line that isn't the answer al
   return x and not (pick and pick.question == x.question and pick.option == x.option)
 end
 
+local function question_at(b) -- the numbered question the line cursor is in
+  for i = b.cache.focus or 0, 1, -1 do
+    local l = b.cache.page.lines[i]
+    if not l or l.asks or l.fold then return l and l.asks end
+  end
+end
+
 local function hints(b, t)
   local c = b.cache.composer
   if c then return { { "enter", c.action }, { "esc", "cancel" } } end
@@ -620,12 +635,17 @@ local function hints(b, t)
       if here.app then table.insert(out, 2, { "o", "open in its app" }) end
     elseif here.fold then table.insert(out, 1, { "enter", here.folded and "unfold" or "fold" }) end
     local first, last = {}, {}
-    for i, x in ipairs(b.cache.page.numbers) do
+    for i, x in ipairs(b.cache.page.tab and {} or b.cache.page.numbers) do
       if i <= 9 then first[what(x)], last[what(x)] = first[what(x)] or i, i end
     end
-    for _, k in ipairs{ "choose", "view", "open file" } do
+    local tab = not t and tabs[b.state.at or ""]
+    if tab and tab.answer then
+      if question_at(b) then table.insert(out, 1, { "a", "own words" }) end
+      for _, l in ipairs(b.cache.page.lines) do if l.nth and l.nth <= 9 then first.question, last.question = first.question or l.nth, l.nth end end
+    end
+    for _, k in ipairs{ "question", "choose", "view", "open file" } do
       if first[k] then
-        table.insert(out, k == "choose" and 1 or #out + 1, { first[k] == last[k] and tostring(first[k]) or first[k] .. "-" .. last[k], k })
+        table.insert(out, (k == "choose" or k == "question") and 1 or #out + 1, { first[k] == last[k] and tostring(first[k]) or first[k] .. "-" .. last[k], k })
       end
     end
   end
@@ -861,17 +881,56 @@ local function open_file(b, t, path)
   return r ~= nil, r and "opening it through a new tab" or err
 end
 
+local function answer(b, t, question, text) -- a task's goes to its worker, a tab's to the command in the settings
+  local ok, note
+  if t.answer then
+    b.cache.note, b.cache.bad = "sending …", false
+    b:redraw()
+    ok, note = run_command(fill_all(t.answer, t, { question = question, answer = text }), t, b)
+  else ok, note = board.send(b, t, 'Answer to "' .. question .. '": ' .. text) end
+  if ok then
+    local sent = b.state.sent or {}
+    sent[t.slug] = sent[t.slug] or {}
+    sent[t.slug][question] = text
+    b.state.sent = sent
+  end
+  return ok, note
+end
+
 local function send_pick(b, t)
   local x = b.cache.pick
   b.cache.pick = nil -- first, so a second enter can't send it twice
-  if act(b, board.send, t, 'Answer to "' .. x.question .. '": ' .. x.option) then
-    local sent = b.state.sent or {}
-    sent[t.slug] = sent[t.slug] or {}
-    sent[t.slug][x.question] = x.option
-    b.state.sent = sent
-  else
-    b.cache.pick = x
+  if not act(b, answer, t, x.question, x.option) then b.cache.pick = x end
+end
+
+local function to_question(b, t, n) -- on a tab: goes to question n, its recommended answer picked
+  local function find(page) for i, l in ipairs(page.lines) do if l.nth == n then return i end end end
+  local page = b.cache.page
+  local at = find(page)
+  if not at then -- in a folded section: opens those it is in
+    local all, inner = page_lines(t, b.cache.geo.w, function() return true end, function() end, { show = function() end }), ""
+    at = find(all)
+    if not at then return end
+    for i = 1, at do inner = all.lines[i].fold or inner end
+    for i = 1, at do
+      local key = all.lines[i].fold
+      if key and (inner .. "/"):sub(1, #key + 1) == key .. "/" then toggle(b, t, key, false) end
+    end
+    page = page_of(b, t, b.cache.geo.w)
+    at = find(page)
   end
+  local asks, last = page.lines[at].asks, at
+  b.cache.focus, b.cache.pick = at, nil
+  for i = at + 1, #page.lines do
+    local x = page.numbers[page.lines[i].number or 0]
+    if not (x and x.question == asks) then if last > at then break end
+    else
+      last = i
+      if x.best and not (page.sent or {})[asks] then b.cache.focus, b.cache.pick = i, x end
+    end
+  end
+  local top, rows = b.cache.top or 0, b.cache.rows or 1
+  if at <= top + 1 or last >= top + rows then b.cache.top = math.max(at - 3, 0) end
 end
 
 local function use_number(b, t, n, app) -- picks an answer (enter sends it), views a picture or a video, or opens a file in its app
@@ -927,10 +986,14 @@ local function board_key(b, e)
     elseif b.cache.page then
       local l = b.cache.page.lines[b.cache.focus or 0] or {}
       if other_choice(b, l) then use_number(b, page, l.number)
-      elseif b.cache.pick then send_pick(b, t)
+      elseif b.cache.pick then send_pick(b, page)
       elseif l.fold then toggle(b, page, l.fold, not l.folded) end
     end
-  elseif st.page and key:find("^[1-9]$") then use_number(b, page, tonumber(key))
+  elseif st.page and key:find("^[1-9]$") then (t and use_number or to_question)(b, page, tonumber(key))
+  elseif key == "a" and not t and page.answer then
+    local asks = question_at(b)
+    if asks then compose(b, asks, "send", function(_, text) return answer(b, page, asks, text) end)
+    else b.cache.note, b.cache.bad = "go to a question first, with its number or ↑↓", false end
   elseif key == "o" and st.page and b.cache.page and (b.cache.page.lines[b.cache.focus or 0] or {}).app then
     use_number(b, page, b.cache.page.lines[b.cache.focus].number, true)
   elseif not t then return -- the rest is for a task
