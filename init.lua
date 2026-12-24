@@ -631,7 +631,7 @@ local function page_lines(t, w, open, choice, page)
   local function add(text, choices, key)
     for _, r in ipairs(render(text, t.dir, w, open, page, choices, key)) do
       lines[#lines + 1] = { row = r, anchor = r.heading, number = r.number, fold = r.fold, folded = r.folded, caption = r.caption, skip = r.skip, app = r.app,
-        asks = r.asks, nth = r.nth }
+        asks = r.asks, nth = r.nth, section = r.section, about = r.about }
     end
   end
   local function limit(name, text, most)
@@ -655,7 +655,8 @@ local function page_lines(t, w, open, choice, page)
     local _, text = front(read(t.file))
     if not t.at then lines[2] = { row = { { "Nothing here yet: no " .. t.file, "dim" } } } end
     limit(t.file:match("[^/]+$"), text, t.minutes or config.minutes)
-    if not (t.answer or lead()) then add(text) return page end
+    local to = lead()
+    if not (t.answer or to) then add(text) return page end
     add(text, choice)
     for i = #lines, 1, -1 do -- under each question's answers, or its last line, a place for your own words
       local asks, last, own = lines[i].asks, i, true
@@ -671,6 +672,18 @@ local function page_lines(t, w, open, choice, page)
         page.numbers[#page.numbers + 1] = { question = asks, own = true }
         table.insert(lines, last + 1, { number = #page.numbers, row = own and text and { { "  ✓ ", "green" }, { fit(text:gsub("%s+", " "), w - 4), "" } }
           or { { "  ✎ write your own", "dim" } } })
+      end
+      local section = to and lines[i].fold and not lines[i].folded and lines[i].section
+      for j = i + 1, section and #lines or 0 do -- and one under an open section's own lines, if it asks nothing
+        local l = lines[j]
+        if l.section == section then
+          if l.asks or l.fold or l.anchor then last = l.asks and i or last break end
+          if #l.row > 0 then last = j end
+        end
+      end
+      if section and last > i then
+        page.numbers[#page.numbers + 1] = { section = section, what = "write", mark = "about\n" .. section }
+        table.insert(lines, last + 1, { number = #page.numbers, section = section, row = { { "  ✎ write about this", "dim" } } })
       end
     end
     return page
@@ -750,7 +763,7 @@ end
 
 local function page_of(b, t, w) -- drawn again only when its files, the width or the folds change
   local pick, sent = b.cache.pick, (b.state.sent or {})[t.slug] or {}
-  local key = table.concat({ t.slug, t.stamp, w, tostring(b.state.open), rex.json.encode((b.state.folds or {})[t.slug] or {}), age(t.at), pick and pick.question .. pick.option or "", rex.json.encode(sent), b.cache.height }, "|")
+  local key = table.concat({ t.slug, t.stamp, w, tostring(b.state.open), rex.json.encode((b.state.folds or {})[t.slug] or {}), age(t.at), tostring(lead() ~= nil), pick and pick.question .. pick.option or "", rex.json.encode(sent), b.cache.height }, "|")
   if t.settings or b.cache.page_key ~= key then
     b.cache.page_key = key
     local page, old, at = { pictures = {}, sent = sent }, b.cache.page, b.cache.focus
@@ -795,8 +808,13 @@ end
 local function question_at(b) -- the numbered question the line cursor is in
   for i = b.cache.focus or 0, 1, -1 do
     local l = b.cache.page.lines[i]
-    if not l or l.asks or l.fold then return l and l.asks end
+    if not l or l.asks or l.fold or l.anchor then return l and l.asks end
   end
+end
+
+local function line_at(b) -- for the lead: the section the line cursor is in, and what its line says
+  local l = b.cache.page.lines[b.cache.focus or 0] or {}
+  return l.section, l.about
 end
 
 local function hints(b, t)
@@ -821,7 +839,9 @@ local function hints(b, t)
     end
     local tab = not t and tabs[b.state.at or ""]
     if tab and (tab.answer or lead()) then
-      if question_at(b) then table.insert(out, 1, { "a", "own words" }) elseif lead() then table.insert(out, tab.settings and #out + 1 or 1, { "a", "write to the lead" }) end
+      local section, line = line_at(b)
+      if question_at(b) then table.insert(out, 1, { "a", "own words" })
+      elseif lead() then table.insert(out, tab.settings and #out + 1 or 1, { "a", line and "write about this line" or section and "write about this section" or "write to the lead" }) end
       for _, l in ipairs(b.cache.page.lines) do if l.nth and l.nth <= 9 then first.question, last.question = first.question or l.nth, l.nth end end
     end
     for _, k in ipairs{ "question", "choose", "view", "open file" } do
@@ -1068,7 +1088,7 @@ local function answer(b, t, question, text, own) -- a task's goes to its worker,
   local ok, note
   local command = own and t.write or t.answer
   if tabs[t.slug] and not command then
-    ok, note = board.tell(b, text .. "\n\n" .. (question ~= t.title and 'The answer to "' .. question .. '" on ' or "About ") .. t.file)
+    ok, note = board.tell(b, text .. '\n\nThe answer to "' .. question .. '" on ' .. t.file)
   elseif command then
     b.cache.note, b.cache.bad = "sending …", false
     b:redraw()
@@ -1092,6 +1112,12 @@ end
 local function write_own(b, t, question)
   b.cache.pick = nil
   compose(b, question, "send", function(_, text) return answer(b, t, question, text, true) end)
+end
+
+local function write_about(b, t, section, line) -- to the lead: about a line of a tab, a section, or without both the whole tab
+  b.cache.pick = nil
+  local about = "\n\nAbout " .. t.file .. (section and "\nSection: " .. section or "") .. (line and "\nLine: " .. line or "")
+  compose(b, section and line and section .. ": " .. line or section or line or t.title, "send", function(_, text) return board.tell(b, text .. about) end)
 end
 
 local function to_question(b, t, n) -- on a tab: goes to question n, its recommended answer picked
@@ -1161,6 +1187,7 @@ local function use_number(b, t, n, app) -- picks an answer (enter sends it), vie
   for i, l in ipairs(b.cache.page.lines) do if l.number == n and not l.skip then b.cache.focus = i break end end
   if x.setting then return change(b, t, x, app) end
   if x.own then return write_own(b, t, x.question) end
+  if x.section then return write_about(b, t, x.section) end
   if x.caption and not app then return act(b, view, x) end
   if x.file then
     b.cache.note, b.cache.bad = "opening " .. x.file:match("[^/]+$") .. " …", false
@@ -1215,9 +1242,10 @@ local function board_key(b, e)
     end
   elseif st.page and key:find("^[1-9]$") then (t and use_number or to_question)(b, page, tonumber(key))
   elseif key == "a" and not t and page and (page.answer or lead()) then
-    local asks = question_at(b) or not page.write and lead() and page.title
+    local asks = question_at(b)
     if asks then write_own(b, page, asks)
-    else b.cache.note, b.cache.bad = "go to a question first, with its number or ↑↓", false end
+    elseif lead() then write_about(b, page, line_at(b))
+    else b.cache.note, b.cache.bad = "go to a question first, with its number or ↑↓, or choose a lead in " .. SETTINGS.title, false end
   elseif key == "o" and st.page and b.cache.page and (b.cache.page.lines[b.cache.focus or 0] or {}).app then
     use_number(b, page, b.cache.page.lines[b.cache.focus].number, true)
   elseif not t then return -- the rest is for a task

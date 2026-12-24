@@ -103,8 +103,22 @@ Choose it under `lead` on [the Settings tab](#the-settings-tab), from the open t
 rex block call -b BLOCK lead '{"block":"block:…"}'   # BLOCK is the board; the end of the ID is enough
 ```
 
-Then `a` anywhere on a tab writes to it, and answers go to it when the tab has no `answer` or `write` of its own. It gets a file in the
-folder's `.inbox/` and a line that points at it. The choice is in the folder's `.lead`.
+Then `a` on any line of a tab that isn't in a question writes to it about that line, also when the tab has `answer` or `write`. The footer
+says what `a` does on the line, and the text field's title what you write about. On a heading that is its section, and so it is at
+`✎ write about this`, for a click or `enter` under the lines of each open section that asks nothing. Answers go to the lead when the tab
+has no `answer` or `write` of its own.
+
+It gets a file in the folder's `.inbox/` and a line that points at it. A table's row is there whole, however it is wrapped on the screen:
+
+```
+stop this one
+
+About /home/me/work/recap.md
+Section: Under way
+Line: Fix the lamp | waits | buy it
+```
+
+The choice is in the folder's `.lead`.
 
 ## Automation through Rex
 

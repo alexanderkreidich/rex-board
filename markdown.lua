@@ -129,6 +129,8 @@ local function wrap(row, n, hang)
 end
 M.inline, M.wrap = inline, wrap
 
+local function words(text) return M.plain({ inline(text, { link = function(url) return url end }) }) end -- without its marks
+
 -- ---------- tables ----------
 
 local function cells(line)
@@ -155,10 +157,15 @@ local function table_rows(lines, n, ctx)
     local tone = WORDS[text:lower():gsub("[*`]", "")]
     return inline(text, ctx, trim((style or "") .. " " .. (tone or "")))
   end
-  local rows, widths = { {} }, {}
+  local function whole(r) -- for each line that a row takes on the screen
+    local out = {}
+    for c = 1, count do out[c] = words(r[c] or "") end
+    return table.concat(out, " | ")
+  end
+  local rows, widths = { { about = whole(head) } }, {}
   for c = 1, count do rows[1][c] = cell(head[c], "bold") end
   for _, r in ipairs(body) do
-    local row = {}
+    local row = { about = whole(r) }
     for c = 1, count do row[c] = cell(r[c] or "") end
     rows[#rows + 1] = row
   end
@@ -174,7 +181,10 @@ local function table_rows(lines, n, ctx)
       if i > 2 then out[#out + 1] = {} end
       for c = 1, count do
         local label = add(styled(rows[1][c], "dim"), { span(": ") })
-        add(out, wrap(add(label, rows[i][c]), n, 2))
+        for _, r in ipairs(wrap(add(label, rows[i][c]), n, 2)) do
+          r.about = rows[i].about
+          out[#out + 1] = r
+        end
       end
     end
     return out
@@ -185,10 +195,10 @@ local function table_rows(lines, n, ctx)
     widths[widest], total = widths[widest] - 1, total - 1
   end
   local out, tall = {}, false
-  local function rule(cross)
+  local function rule(above)
     local parts = {}
     for c = 1, count do parts[c] = ("─"):rep(widths[c]) end
-    return { span(table.concat(parts, "─" .. cross .. "─"), "dim") }
+    return { span(table.concat(parts, "─┼─"), "dim"), about = rows[above].about }
   end
   local laid = {}
   for i, r in ipairs(rows) do
@@ -201,16 +211,16 @@ local function table_rows(lines, n, ctx)
     laid[i] = { cols, high }
   end
   for i, r in ipairs(laid) do
-    if i > 2 and tall then out[#out + 1] = rule("┼") end
+    if i > 2 and tall then out[#out + 1] = rule(i - 1) end
     for y = 1, r[2] do
-      local row = {}
+      local row = { about = rows[i].about }
       for c = 1, count do
         if c > 1 then row[#row + 1] = span(" │ ", "dim") end
         add(row, padded(r[1][c][y] or {}, widths[c], align[c]))
       end
       out[#out + 1] = row
     end
-    if i == 1 then out[#out + 1] = rule("┼") end
+    if i == 1 then out[#out + 1] = rule(i) end
   end
   return out
 end
@@ -224,9 +234,10 @@ local function code(text, n, lang)
   if lang and lang ~= "" then out[1] = { span("│ ", "dim"), span(lang, "dim italic") } end
   for line in each_line(text) do
     line = line:gsub("\t", "  ")
+    local about = trim(line)
     repeat -- code keeps its spaces: cut, not wrapped at words
       local head = W(line) > n - 2 and rex.text.truncate(line, n - 2) or line
-      out[#out + 1] = { span("│ ", "dim"), span(head) }
+      out[#out + 1] = { span("│ ", "dim"), span(head), about = about }
       line = line:sub(#head + 1)
     until line == "" or head == ""
   end
@@ -574,17 +585,19 @@ end
 
 -- opts: width; link(url, picture) -> hyperlink, digit, place; choice(question, option) -> place, mark, digit; sent(question); folds; open(key, default) -> unfolded; warn(text);
 -- picture(hyperlink, caption, width) -> the rows that show it under its caption.
--- A row that folds or unfolds a section has its key in `fold`.
+-- A row that folds or unfolds a section has its key in `fold`. `section` is the headings a row stands under, "Doors / Front", and
+-- `about` what it says, whole also when it is wrapped; a heading, a border and a blank row have only the section.
 function M.render(text, opts)
   local ctx = { link = opts.link or function(url) return url end }
   local n, warn = opts.width, opts.warn or function() end
   local lines, out, i = {}, {}, 1
   for l in each_line((text:gsub("\r", ""):gsub("<!%-%-.-%-%->", ""))) do lines[#lines + 1] = l end
+  local section = opts.section
   local function gap() if #out > 0 and #out[#out] > 0 then out[#out + 1] = {} end end
   local function nested(list, less)
     local o = {}
     for k, v in pairs(opts) do o[k] = v end
-    o.width = n - less
+    o.width, o.section = n - less, section
     return M.render(table.concat(list, "\n"), o)
   end
   local path = {} -- the headings above, by level: a fold's key, the same whatever is open
@@ -593,6 +606,9 @@ function M.render(text, opts)
     local key = opts.key or ""
     for l = 1, level - 1 do if path[l] then key = key .. "/" .. path[l] end end
     path[level] = title
+    local names = { opts.section }
+    for l = 1, level do names[#names + 1] = path[l] and words(path[l]) end
+    section = table.concat(names, " / ")
     return key .. "/" .. title
   end
   local function is_open(key, default)
@@ -616,7 +632,7 @@ function M.render(text, opts)
   end
 
   while i <= #lines do
-    local line = lines[i]
+    local line, from, outer = lines[i], #out, nil
     local ticks, lang = line:match("^%s*(```+)%s*([%w_+-]*)")
     local level, title = line:match("^(#+)%s+(.-)%s*#*$")
     if line:find("^%s*$") then gap() i = i + 1
@@ -663,7 +679,7 @@ function M.render(text, opts)
         i = i + 1
       end
       i = i + 1
-      head = head or "Details"
+      head, outer = head or "Details", section
       local key = key_of(head, 6)
       path[6] = nil
       if is_open(key, false) then
@@ -744,7 +760,7 @@ function M.render(text, opts)
             span(mark == "sent" and "✓ " or mark and "◉ " or "○ ", (mark or best) and "green" or "dim") }
           local hang = M.width(head)
           for _, r in ipairs(wrap(add(head, inline(choice, ctx, mark and "bold green" or best and "green" or "")), n, hang)) do
-            r.number = number
+            r.number, r.about = number, words(choice)
             out[#out + 1] = r
           end
         end
@@ -754,9 +770,20 @@ function M.render(text, opts)
         local hang = M.width(head) -- before `head` grows
         local rows = wrap(add(head, spans), n, hang)
         if nth then rows[1].asks, rows[1].nth = asks, tonumber(nth) end
+        local about = words(whole)
+        for _, r in ipairs(rows) do r.about = about end
         add(out, rows)
       end
     end
+    for k = from + 1, #out do
+      local r = out[k]
+      if not r.skip then -- a picture's rows are drawn once for all pages
+        r.section = r.section or section
+        local x = r.about or (r.caption or M.plain({ r })):gsub("\226[\148-\151][\128-\191]", " "):gsub("%s+", " ") -- without lines and boxes
+        r.about = not (r.fold or r.heading) and trim(x):match(".+") or nil
+      end
+    end
+    section = outer or section
   end
   while #out > 0 and #out[#out] == 0 do out[#out] = nil end
   while #out > 0 and #out[1] == 0 do table.remove(out, 1) end
