@@ -7,7 +7,7 @@ if grep -nEi 'claude|codex|gemini|antigravity|openai|anthropic' *.lua | grep -vE
   echo "FAIL the board names an agent outside its default settings (AGENTS.md)"; exit 1
 fi
 if [ $# = 0 ]; then # all parts at once, each with a server of its own
-  failed=0; for part in board tabs pictures settings choices changes; do ./test.sh $part & parts="${parts:-} $!"; done
+  failed=0; for part in board tabs lines places pictures settings choices changes; do ./test.sh $part & parts="${parts:-} $!"; done
   for p in $parts; do wait $p || failed=1; done; exit $failed
 fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/rex-board.XXXXXX"); dir=$(cd "$dir" && pwd -P)
@@ -202,6 +202,7 @@ key 1; click "$(row 'write your own')"; check "a click opens the composer" "Whic
 r send -s "$s" -b "$B" "dark green"; key enter; check "own words go to their own command" "^OWN Which color\? = dark green$" answers
 check "and are shown under the question" "✓ dark green" screen
 check "in the board's session, not the server's" "^none$" cat "$dir/session"
+key pageup pageup a; check "outside a question it asks for one, or for a lead" "go to a question first, .* choose a lead in Settings" screen
 # a lead: any block, here a shell that says what it was told
 once "no such block" "no block nowhere-at-all" m lead '{"block":"nowhere-at-all"}'
 L=$(r api call -s "$s" session.new_window '{"focus":false,"layout":{"block":{"flavor":"com.superlogical.terminal.shell","label":"boss","options":{"command":["sh","-c","while read -r l; do echo \"GOT $l\"; done"]}}}}' | grep -oE 'block:[0-9a-f-]+' | head -1)
@@ -212,8 +213,6 @@ key a; r send -s "$s" -b "$B" "tidy up"; key enter
 check "the lead is told" "GOT Read .*/.inbox/.*.md and do what it says" r capture -s "$s" -b "$L" --unwrap
 check "with the words and what they are about" "^tidy up$" sh -c "cat $dir/tasks/.inbox/*.md"
 key 1 enter; check "an answer goes to it too" 'The answer to "Go\?" on .*plain.md' sh -c "cat $dir/tasks/.inbox/*.md"
-m open '{"slug":"tab:Recap"}' > /dev/null
-key 2 up a; check "outside a question it asks for one" "go to a question first" screen
 # a board whose settings have no tabs
 echo "rex.plugin{ name = \"bare\", module = \"board\", settings = { id = \"bare\", title = \"Bare\", dir = \"$dir/tasks\", every = 1 } }" >> "$dir/rex/init.lua"; r config reload > /dev/null
 B=; for _ in $(seq 20); do B=$(r api call -s "$s" session.new_window '{"focus":false,"layout":{"block":{"flavor":"board.bare.tasks"}}}' 2> /dev/null | grep -oE 'block:[0-9a-f-]+' | head -1); [ -n "$B" ] && break; sleep 0.3; done
@@ -221,6 +220,99 @@ m resize '{"columns":100,"rows":30}' > /dev/null; check "without tabs the header
 key down; check "and the footer the other one" "tab Settings" foot
 key tab; check "tab opens it" "▸ lead " screen; check "and goes back" "tab Tasks" foot
 key tab; check "to the same task" "▌ .*From outside" marked
+}
+
+# With a lead, any line of a tab can be written about: with the key, in `lines`, and at its places for that.
+recap() {
+cat > "$dir/recap.md" <<'R'
+Up top, a **bold** line.
+
+## Under way
+| Goal | Now | Next |
+|---|---|---|
+| Paint the hall | sanding the long wall by the stairs, then the short one, and after it the doors with all of their frames | paint on Monday |
+| Fix the lamp | [waits](https://example.com/7) | **buy** it |
+
+### Details
+hidden tail
+
+## Garden
+A long line about the fence that has to be mended, the gate that has to be oiled and the old apple tree that has to be cut back.
+
+## Later
+
+## Ask
+**1. Go?**
+Options: yes (recommended) · no
+
+## Doors
+### Front
+Oil it.
+<details><summary>Which oil</summary>
+Linseed.
+</details>
+R
+marked() { screen | grep '▌' | head -1; }; foot() { screen | tail -1; }; title() { screen | tail -3 | head -1; }
+answers() { cat "$dir/answers" 2> /dev/null || echo none; }
+count() { m page "{\"slug\":\"tab:$1\"}" | sed 's/\\n/\
+/g' | grep -c "write about this"; }
+told() { cat "$(ls "$dir"/tasks/.inbox/*.md | tail -1)"; }
+go() { local way=down; [ $# = 2 ] && way=$2; for _ in $(seq 40); do marked | grep -q -- "$1" && return; key $way; done; echo "never at $1"; } # to a line
+say() { r send -s "$s" -b "$B" "$1"; key enter; check "  it is sent" "sent to the lead" screen; }
+m resize '{"columns":100,"rows":45}' > /dev/null; m refresh > /dev/null; m open '{"slug":"tab:Recap"}' > /dev/null
+}
+boss() { # makes a shell the lead that says what it was told
+L=$(r api call -s "$s" session.new_window '{"focus":false,"layout":{"block":{"flavor":"com.superlogical.terminal.shell","label":"boss","options":{"command":["sh","-c","while read -r l; do echo \"GOT $l\"; done"]}}}}' | grep -oE 'block:[0-9a-f-]+' | head -1)
+m lead "{\"block\":\"$L\"}" > /dev/null; sleep 1.2
+}
+lines() {
+recap; boss
+# a table's row, also where it is wrapped, and the line under it
+go "Fix the lamp"; check "the footer says so on a row" "a write about this line" foot
+key a; check "the title is the row" "Under way: Fix the lamp \| waits \| buy it" title
+say "stop this one"; check "the lead has the words" "^stop this one$" told
+check "the file" "^About $dir/recap.md$" told; check "the section" "^Section: Under way$" told; check "and the row" "^Line: Fix the lamp \| waits \| buy it$" told
+check "it was told in its tab" "GOT Read .*/.inbox/.*.md and do what it says" r capture -s "$s" -b "$L" --unwrap
+hall="Paint the hall \| sanding the long wall .* with all of their frames \| paint on Monday"
+go "frames" up; key a; check "the title of a long one is cut" "Under way: Paint the hall .*…" title
+say "show me first"; check "a wrapped row is whole" "^Line: $hall$" told
+go "─┼─"; key a; check "the border under it is the same row" "Under way: Paint the hall" title; key esc
+m resize '{"columns":24,"rows":45}' > /dev/null; go "Next: paint"; key a; say "narrow"; check "and one drawn as a block" "^Line: $hall$" told
+m resize '{"columns":100,"rows":45}' > /dev/null
+# other lines
+go "Up top" up; key a; say "why"; check "above the first heading there is no section" "^About .*recap.md Line: Up top, a bold line. $" sh -c "echo \"\$1\" | tail -2 | tr '\n' ' '" sh "$(told)"
+go "▾ Under way"; check "a heading is its section" "a write about this section" foot
+key a; say "faster"; check "without a line" "^Section: Under way$" sh -c "echo \"\$1\" | tail -1" sh "$(told)"
+go "▸ Details"; key a; say "drop it"; check "a folded one too, with those above it" "^Section: Under way / Details$" sh -c "echo \"\$1\" | tail -1" sh "$(told)"
+go "cut back"; key a; say "no"; check "a wrapped line is whole" "^Line: A long line about the fence .* cut back\.$" told
+go "Later"; key a; say "now"; check "an empty section" "^Section: Later$" told
+go "Oil it"; key a; say "both sides"; check "a section inside another" "^Section: Doors / Front$" told; check "and its line" "^Line: Oil it.$" told
+}
+places() {
+recap
+check "without a lead there is nothing to click" "^0$" count Recap
+go "Fix the lamp"; check "nor a word of it in the footer" "^ *1 question +esc back" foot
+key a; check "and the key says where to get one" "choose a lead in Settings" foot
+boss; key up # the note goes with the next key
+check "a lead brings a place under each open section that asks nothing" "^3$" sh -c "echo \"\$1\" | grep -c '✎ write about this'" sh "$(screen)"
+check "right under its lines" "^  ✎ write about this" sh -c "echo \"\$1\" | grep -A1 'Oil it' | tail -1 | sed 's/^ //'" sh "$(screen)"
+check "none on Settings" "^0$" count Settings
+# questions are as they were
+key 1 enter; check "an answer goes to its command" "^Go\? = yes$" answers
+go "Go?" up; check "a question takes own words" "1 question +a own words" foot
+key a; r send -s "$s" -b "$B" "maybe"; key enter; check "which go to theirs" "^OWN Go\? = maybe$" answers
+check "nothing else went there" "^2$" sh -c "grep -c . $dir/answers"
+# the mouse
+click "$(row 'write about this')"; check "a click on the place opens the text field" "Under way *$" title
+say "all of it"; check "about the section" "^Section: Under way$" sh -c "echo \"\$1\" | tail -1" sh "$(told)"
+key up; go "write about this"; check "the footer on it" "a write about this section +enter write" foot
+key enter; check "enter does it too" "Under way *$" title; key esc
+click "$(row '▾ Garden')"; check "none in a folded section" "^2$" sh -c "echo \"\$1\" | grep -c '✎ write about this'" sh "$(screen)"
+click "$(row '▸ Which oil')"; check "one in an open detail" "^3$" sh -c "echo \"\$1\" | grep -c '✎ write about this'" sh "$(screen)"
+go "Linseed"; key a; check "it stands under its section" "Doors / Front / Which oil: Linseed" title; key esc
+m open '{"slug":"tab:Settings"}' > /dev/null; key down a; check "Settings is written about as a whole" "^ *Settings *$" title; key esc
+m open '{"slug":"tab:Recap"}' > /dev/null; go "Fix the lamp"; rm "$dir/tasks/.lead"
+check "without the lead the places are gone" "^0$" count Recap; check "from the screen too" "^0$" sh -c "sleep 1.2; $(declare -f r screen); dir=$dir s=$s B=$B; screen | grep -c '✎ write about this'; true"
 }
 
 # The board's own tab, in three parts: values that are typed, those that are chosen, and what else changes them.
@@ -312,7 +404,7 @@ to picture; put 4; check "the board wins over an extension" "picture +4 +↺ thi
 check "a setting nobody knows is shown" "Not the board's own" sh -c "sed -i.bak 's/title = \"Test\"/title = \"Test\", colour = \"red\"/' $dir/rex/init.lua; $(declare -f r m page); dir=$dir s=$s B=$B; r config reload > /dev/null; page"
 }
 
-case $1 in settings | choices | changes) "$1"; finish "$1";; esac
+case $1 in lines | places | settings | choices | changes) "$1"; finish "$1";; esac
 if [ "$1" = pictures ]; then pictures; finish pictures; fi
 if [ "$1" = tabs ]; then tabs; finish tabs; fi
 
