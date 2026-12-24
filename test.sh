@@ -152,8 +152,13 @@ once "nor do the methods for tasks" "no task tab:Recap" m archive '{"slug":"tab:
 key d; check "d opens its details" "hidden tail" screen; key d
 for _ in $(seq 200); do echo word; done >> "$dir/recap.md"; m refresh > /dev/null
 check "longer than its minutes is a warning" "recap.md takes about 2 min to read, the limit is 1" m page '{"slug":"tab:Recap"}'
-marked() { screen | grep '▌' | head -1; }
-key tab tab; check "tab again is the list, at the same task" "▌ .*From outside" marked
+marked() { screen | grep '▌' | head -1; }; foot() { screen | tail -1; }
+key tab; check "tab again is the next one" "Go\?" screen; check "the footer names the one after" "tab Settings" foot
+key tab; check "then Settings" "▸ lead " screen; check "and the list after it" "tab Tasks" foot
+key tab; check "which is at the same task" "▌ .*From outside" marked; check "and names the first" "tab Recap" foot
+key ,; once "a comma does nothing" "▌ .*From outside" marked; once "and isn't in the footer" "^0$" sh -c "echo \"\$1\" | grep -c ', settings'" sh "$(foot)"
+m resize '{"columns":34,"rows":30}' > /dev/null; check "a narrow header has no room for Settings" "^ ?Test   Tasks   Recap [0-9]+m +[0-9:]+$" sh -c "echo \"\$1\" | head -1" sh "$(screen)"
+key tab tab tab; check "tab reaches it there too" "▸ lead " screen; key tab; m resize '{"columns":100,"rows":30}' > /dev/null
 m open '{"slug":"tab:Recap"}' > /dev/null; check "a method opens it" "Waits for the color" screen
 key esc; check "esc is the list too" "▌ .*From outside" marked
 r send -s "$s" -b "$B" $'\e[<0;19;1M\e[<0;19;1m'; check "a click in the header opens it" "Waits for the color" screen
@@ -209,6 +214,13 @@ check "with the words and what they are about" "^tidy up$" sh -c "cat $dir/tasks
 key 1 enter; check "an answer goes to it too" 'The answer to "Go\?" on .*plain.md' sh -c "cat $dir/tasks/.inbox/*.md"
 m open '{"slug":"tab:Recap"}' > /dev/null
 key 2 up a; check "outside a question it asks for one" "go to a question first" screen
+# a board whose settings have no tabs
+echo "rex.plugin{ name = \"bare\", module = \"board\", settings = { id = \"bare\", title = \"Bare\", dir = \"$dir/tasks\", every = 1 } }" >> "$dir/rex/init.lua"; r config reload > /dev/null
+B=; for _ in $(seq 20); do B=$(r api call -s "$s" session.new_window '{"focus":false,"layout":{"block":{"flavor":"board.bare.tasks"}}}' 2> /dev/null | grep -oE 'block:[0-9a-f-]+' | head -1); [ -n "$B" ] && break; sleep 0.3; done
+m resize '{"columns":100,"rows":30}' > /dev/null; check "without tabs the header has two names" "^ ?Bare   Tasks   Settings +[0-9]" screen
+key down; check "and the footer the other one" "tab Settings" foot
+key tab; check "tab opens it" "▸ lead " screen; check "and goes back" "tab Tasks" foot
+key tab; check "to the same task" "▌ .*From outside" marked
 }
 
 # The board's own tab, in three parts: values that are typed, those that are chosen, and what else changes them.
@@ -219,11 +231,12 @@ at() { screen | grep '▌'; }; to() { click "$(row "^.[ ▸▾]* $1 ")"; } # a c
 put() { r send -s "$s" -b "$B" "$1"; key enter; } # words, and enter; over 60 letters `send` cuts off
 paste() { r api call -s "$s" block.event "{\"block_id\":\"$B\",\"event\":{\"type\":\"paste\",\"payload\":{\"text\":\"$1\"}}}" > /dev/null; }
 press() { r send -s "$s" -b "$B" $'\e[<0;'"$1;$2"$'M\e[<0;'"$1;$2"'m'; sleep 0.2; }
+own_tab() { m open '{"slug":"tab:Settings"}' > /dev/null; }
 show() { mkdir "$dir/tasks/mine"; echo "# Mine" > "$dir/tasks/mine/task.md"; m resize '{"columns":100,"rows":45}' > /dev/null; check "the task is there" "Mine" screen; key down; }
 settings() {
 show; check "it is in the header" "Plain +Settings" screen
-key tab tab tab; check "tab goes round the other tabs as before" "▌ .*Mine" at
-key ,; check "a key opens it, at the first setting" "▌▸ lead +nobody yet +default" at
+key enter tab; check "tab stays on a task's page" "Test / mine" screen; check "where it goes to the next part" "tab next " screen; key esc
+key tab tab tab; check "from the list it opens Settings, at the first setting" "▌▸ lead +nobody yet +default" at
 key 1 x s o t d d; check "a task's keys do nothing there" "▌▸ lead +nobody yet +default" at
 check "no setting is missing" "^$" sh -c "sed -n '/^local DEFAULTS/,/^}/s/^  \([a-z]*\) = .*/\1/p' init.lua | while read -r x; do echo \"\$1\" | grep -qE \"(^| )\$x  \" || echo \"\$x\"; done" sh "$(page)"
 check "a default says so" "^ +width +120 +default" page
@@ -245,7 +258,7 @@ key ctrl+u; put "Look at {file} {slug}"; check "and nothing that isn't always th
 to folds; key ctrl+u; put "secret, hidden"; check "a list is typed with commas" '"folds":\["secret","hidden"\]' kept
 printf '## Secret plan\nunder it\n' > "$dir/recap.md"; m refresh > /dev/null; m open '{"slug":"tab:Recap"}' > /dev/null
 check "and changes the pages" "▸ Secret plan" screen
-key ,; to title; key ctrl+u; put "Mine"; check "a title is in the header at once" "^ Mine +Tasks" screen
+own_tab; to title; key ctrl+u; put "Mine"; check "a title is in the header at once" "^ Mine +Tasks" screen
 restart; check "all of it is there after a restart" "^ Mine +Tasks" screen; check "in the file and in use" "message +Look at .file. +↺ this board" screen
 # a button for the mouse
 press 52 "$(row ' title  ')"; check "a click on the button puts it back" "title +Test +init.lua" screen
@@ -253,7 +266,7 @@ check "only that one" '"cwd".*"folds".*"message"' kept
 for x in cwd message folds; do press 52 "$(row " $x  ")"; done; check "until none is left" "No such file" kept
 }
 choices() {
-show; key ,; to worker; check "a click unfolds the workers, by their names" "◉ default" screen; key down down
+show; own_tab; to worker; check "a click unfolds the workers, by their names" "◉ default" screen; key down down
 check "the arrows go to them" "▌ +○ other" at; key enter; check "enter chooses" "worker +other +↺ this board" screen
 check "and folds them" "▌▸ worker" at
 m start '{"slug":"mine"}' > /dev/null; check "that one starts the next task" '"worker":"other"' cat "$dir/tasks/mine/run.json"
@@ -276,12 +289,12 @@ key down up; check "with r before a in the footer" "r put back: nobody .*a write
 key r; check "nobody again" "lead +nobody yet +default" screen; check "for other tools too" "No such file" cat "$dir/tasks/.lead"
 }
 changes() { # by others, by a broken file, in init.lua and by an extension
-show; key ,; echo '{"picture":7,"width":3,"nope":1}' > "$own"; check "a change from outside is taken" "picture +7 +↺ this board" screen
+show; own_tab; echo '{"picture":7,"width":3,"nope":1}' > "$own"; check "a change from outside is taken" "picture +7 +↺ this board" screen
 check "what is wrong in it is not" "width +120 +default" screen; check "and says why" "⚠ width is ignored: it takes a whole" screen
 check "an unknown name too" "nope is ignored: it can't be set on the board" page
 printf '{"picture":' > "$own"; check "a half-written file is ignored" "⚠ the file is ignored, it isn't JSON" screen
 check "and changes nothing" "picture +7 +↺ this board" screen; key esc; check "it shows in the header" "Settings ⚠" screen
-restart; check "a board starts with it" "Settings ⚠" screen; key ,; check "without it" "picture +12 +default" screen
+restart; check "a board starts with it" "Settings ⚠" screen; own_tab; check "without it" "picture +12 +default" screen
 to minutes; put 9; check "a change starts a new one" '^{"minutes":9}$' kept; check "and keeps the broken one" '^{"picture":$' cat "$own.broken"
 to every; put 600; sleep 1.2; echo '{"minutes":8}' > "$own"; sleep 1.5; check "a longer pause is in use at once" "minutes +9" screen
 m refresh > /dev/null; check "and a shorter one" "minutes +8" screen; echo '{"minutes":7,"every":2}' > "$own"; check "by itself again" "minutes +7" screen

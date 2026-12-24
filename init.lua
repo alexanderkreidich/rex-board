@@ -69,16 +69,17 @@ for k, v in pairs(given) do config[k] = v end
 -- What an extension gets (settings.extend = "module", a module returning function(board)).
 local board = { config = config, tasks = {}, keys = {}, hooks = {}, decorate = nil, fences = markdown.fences }
 local blocks, by_slug, known, problem, loading, loaded = {}, {}, {}, nil, false, false
-local tabs = {} -- in the settings' order, and by slug, "tab:TITLE". A tab is drawn as a task's page is, but nothing can be done to it
+local tabs = { [0] = { title = "Tasks" } } -- the header's names in order, 0 is the list, and the tabs by slug too, "tab:TITLE".
+  -- A tab is drawn as a task's page is, but nothing can be done to it
 for i, x in ipairs(config.tabs) do
   local file = x.file:gsub("^~", HOME)
   tabs[i] = { slug = "tab:" .. x.title, title = x.title, minutes = x.minutes, answer = x.answer, write = x.write, file = file, dir = file:match("^(.*)/"), stamp = "" }
   tabs[tabs[i].slug] = tabs[i]
 end
--- The last tab is the board's own, and only in the header: `tab` goes round yours.
+-- The last one is the board's own.
 local SETTINGS = { title = tabs["tab:Settings"] and "Board settings" or "Settings", settings = true, file = config.dir .. "/.settings.json", dir = config.dir, stamp = "" }
 SETTINGS.slug = "tab:" .. SETTINGS.title
-tabs[SETTINGS.slug] = SETTINGS
+tabs[#tabs + 1], tabs[SETTINGS.slug] = SETTINGS, SETTINGS
 board.blocks = blocks -- the open boards, as keys
 
 -- ---------- files ----------
@@ -714,6 +715,12 @@ local function shown(b) -- what the page shows: a task or a tab
   return b.state.page and (by_slug[at] or tabs[at]) or nil
 end
 
+local function next_tab(b) -- the name in the header after the one on screen, and round again
+  local at = 0
+  for i, x in ipairs(tabs) do if x == shown(b) then at = i end end
+  return tabs[at + 1] or tabs[0]
+end
+
 local function turn_to(b, slug) -- the page of a task or a tab; without a slug the list, at the task it was at
   local st = b.state
   if tabs[st.at or ""] then st.at, st.back = st.back, nil end
@@ -795,9 +802,8 @@ end
 local function hints(b, t)
   local c = b.cache.composer
   if c then return { { "enter", c.action }, { "esc", "cancel" } } end
-  local next_tab = #tabs > 0 and not (b.state.page and t) -- on the list and on a tab
-  local out = b.state.page and { { "esc", "back" }, { "tab", next_tab and "next tab" or "next" }, { "d", b.state.open and "fold details" or "unfold all" }, { "c", "copy" } }
-    or { { "enter", "open" }, { "n", "new" }, next_tab and { "tab", tabs[1].title } or nil }
+  local out = b.state.page and { { "esc", "back" }, { "tab", t and "next" or next_tab(b).title }, { "d", b.state.open and "fold details" or "unfold all" }, { "c", "copy" } }
+    or { { "enter", "open" }, { "n", "new" }, { "tab", next_tab(b).title } }
   if b.state.at == SETTINGS.slug then table.remove(out, 3) end -- nothing there is worth unfolding at once
   local here = b.state.page and b.cache.page and b.cache.page.lines[b.cache.focus or 0] or {}
   if b.state.page and b.cache.pick and not other_choice(b, here) then return { { "enter", "send: " .. b.cache.pick.option }, { "esc", "cancel" } } end
@@ -831,7 +837,6 @@ local function hints(b, t)
     for _, k in ipairs(own_keys(t)) do out[#out + 1] = { k.key, k.title } end
     out[#out + 1] = { "x", "archive" }
   end
-  if not b.state.page then out[#out + 1] = { ",", "settings" } end
   return out
 end
 
@@ -902,14 +907,14 @@ local function draw(b, f)
   local top = { style.bold(fit(config.title .. (st.page and t and " / " .. t.slug or ""), w - 8)) }
   if not (st.page and t) then
     local x = rex.text.width(config.title)
-    for i = 0, #tabs + 1 do
-      local tab = i > #tabs and SETTINGS or tabs[i]
-      local name, here = i == 0 and "Tasks" or tab.title, page == tab
-      local old = tab and (tab.at and " " .. age(tab.at) or tab.settings and #settings.bad > 0 and " ⚠") or ""
+    for i = 0, #tabs do
+      local tab = tabs[i]
+      local name, here = tab.title, (page or tabs[0]) == tab
+      local old = tab.settings and (#settings.bad > 0 and " ⚠" or "") or tab.at and " " .. age(tab.at) or ""
       local to = x + 3 + rex.text.width(name .. old)
       if to > w - 8 then break end
       top[#top + 1], top[#top + 2], top[#top + 3] = "   ", here and style["bold underline"](name) or style.dim(name), style.dim(old)
-      b.cache.tabs[#b.cache.tabs + 1] = { from = x + 3, to = to, slug = tab and tab.slug }
+      b.cache.tabs[#b.cache.tabs + 1] = { from = x + 3, to = to, slug = tab.slug }
       x = to
     end
   end
@@ -1177,12 +1182,7 @@ local function board_key(b, e)
   elseif key == "esc" then if b.cache.pick then b.cache.pick = nil else turn_to(b) end
   elseif key == "d" then
     if st.page then st.open, st.folds, b.cache.focus = not st.open, nil, nil else st.unfold = not st.unfold end
-  elseif key == "tab" and (#tabs > 0 or page) and not (st.page and t) then
-    local at = 0
-    for i, x in ipairs(tabs) do if x == page then at = i end end
-    if page == SETTINGS then at = #tabs end
-    turn_to(b, tabs[at + 1] and tabs[at + 1].slug)
-  elseif key == "," and not (st.page and t) then turn_to(b, SETTINGS.slug)
+  elseif key == "tab" and not (st.page and t) then turn_to(b, next_tab(b).slug)
   elseif key == "r" and page == SETTINGS and b.cache.page then
     local l = b.cache.page.lines[b.cache.focus or 0]
     if l and l.number then use_number(b, page, l.number, true) end
