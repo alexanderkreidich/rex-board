@@ -7,7 +7,7 @@ if grep -nEi 'claude|codex|gemini|antigravity|openai|anthropic' *.lua | grep -vE
   echo "FAIL the board names an agent outside its default settings (AGENTS.md)"; exit 1
 fi
 if [ $# = 0 ]; then # all parts at once, each with a server of its own
-  failed=0; for part in board tabs lines places pictures settings choices changes; do ./test.sh $part & parts="${parts:-} $!"; done
+  failed=0; for part in board tabs arrows parts lines places pictures settings choices changes; do ./test.sh $part & parts="${parts:-} $!"; done
   for p in $parts; do wait $p || failed=1; done; exit $failed
 fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/rex-board.XXXXXX"); dir=$(cd "$dir" && pwd -P)
@@ -123,7 +123,7 @@ pictures() { # of 320×160 pixels, the right half blue, and files that can't be 
   viewer() { r capture -s "$s" -b board-viewer 2>&1; }
   vkey() { for k in "$@"; do r send-key -s "$s" -b board-viewer "$k"; done; }
   click "$(row 'Left half')"; check "a click on a picture views it" "Left half .*←→ 1/[45]" viewer
-  vkey right right; check "the next ones with an arrow" "3/[45]" viewer
+  vkey right right; check "the next ones with an arrow" "3/[45]" viewer; vkey left; check "and the one before" "2/[45]" viewer
   vkey esc; check "esc closes it" "not found" viewer
   key 1; check "a number views it too" "Left half" viewer
   sleep 0.6; r send -s "$s" -b board-viewer $'\e[<0;9;9M\e[<0;9;9m'; check "a click closes it" "not found" viewer
@@ -220,6 +220,8 @@ m resize '{"columns":100,"rows":30}' > /dev/null; check "without tabs the header
 key down; check "and the footer the other one" "tab Settings" foot
 key tab; check "tab opens it" "▸ lead " screen; check "and goes back" "tab Tasks" foot
 key tab; check "to the same task" "▌ .*From outside" marked
+key right; check "→ opens it" "▸ lead " screen; key right; check "and goes back" "▌ .*From outside" marked
+key left; check "so does ←" "▸ lead " screen; key left; check "both ways" "▌ .*From outside" marked
 }
 
 # With a lead, any line of a tab can be written about: with the key, in `lines`, and at its places for that.
@@ -287,6 +289,45 @@ go "▸ Details"; key a; say "drop it"; check "a folded one too, with those abov
 go "cut back"; key a; say "no"; check "a wrapped line is whole" "^Line: A long line about the fence .* cut back\.$" told
 go "Later"; key a; say "now"; check "an empty section" "^Section: Later$" told
 go "Oil it"; key a; say "both sides"; check "a section inside another" "^Section: Doors / Front$" told; check "and its line" "^Line: Oil it.$" told
+}
+# `→` does what `tab` does, `←` the same the other way. Neither opens, folds, picks or sends.
+two() { # the list at the second of three tasks, with a long page
+recap; key esc
+for x in one two three; do mkdir "$dir/tasks/$x"; echo "# Task $x" > "$dir/tasks/$x/task.md"; done
+d=$dir/tasks/two; printf -- '---\nstate: needs-input\nstep: waits\n---\n- [x] Sand it\n' > "$d/status.md"; touch "$d/lamp.png"
+printf '## Paint it\nOptions: yes (recommended) · no\n' > "$d/questions.md"
+{ printf '![The lamp](lamp.png)\n\n## Walls\n'; for i in $(seq 40); do printf 'Wall %s.\n\n' "$i"; done; printf '### Details\nhidden tail\n'; } > "$d/result.md"
+m resize '{"columns":100,"rows":30}' > /dev/null; m refresh > /dev/null; check "the list" "Task three" screen; go "Task two"
+}
+arrows() {
+two
+# the header: the footer names the page after the one on screen
+for x in Plain Settings Tasks Recap; do key right; check "→ goes on, $x is next" "tab $x( |$)" foot; done; check "round to the same task" "▌.*Task two" marked
+for x in Tasks Settings Plain Recap; do key left; check "← goes back, $x is next" "tab $x( |$)" foot; done; check "round to it too" "▌.*Task two" marked
+boss; m open '{"slug":"tab:Recap"}' > /dev/null
+for x in "▸ Details" "○ no" "write about this"; do
+  go "$x"; key right; check "→ on «${x}» is the next tab" "tab Settings" foot; key left; check "and ← the one before" "tab Plain" foot
+  go "$x"; key left; check "← on it is the list" "tab Recap" foot; key right
+done
+check "nothing is unfolded" "▸ Details" screen; check "or folded, picked or being written" "^0$" sh -c "echo \"\$1\" | grep -cE '▸ Under way|◉|cancel'" sh "$(screen)"
+key 1; check "with an answer picked" "enter send: yes" foot; key right; check "→ is the next tab" "tab Settings" foot
+key left 1 left; check "and ← the list" "tab Recap" foot; check "nothing was sent" "^none$" answers
+own_tab; key right; check "→ on a setting leaves it closed" "tab Recap" foot; own_tab; check "as it was" "▌▸ lead" marked; key left; check "so does ←" "tab Settings" foot
+}
+parts() { # of a task's page, always in sight
+two
+walk() { local n; for n in 1 2 3 4 5 6 7 8; do key "$1"; marked | sed 's/[━ ]*$//'; done | tr '\n' ' '; }
+m open '{"slug":"two"}' > /dev/null; check "a task" "Test / two" screen
+once "→ goes through its parts" "^▌▾━ Now ▌▾━ Asks you ▌▾ Paint it ▌▾━ Asked for ▌▾━ Result ▌▾ Walls ▌▸ Details  1 line ▌▸ Status $" walk right
+key right; check "and round to the first" "▌▾━ Now" marked
+once "← goes through them backwards, round from the first" "^▌▸ Status ▌▸ Details  1 line ▌▾ Walls ▌▾━ Result ▌▾━ Asked for ▌▾ Paint it ▌▾━ Asks you ▌▾━ Now $" walk left
+key esc; m open '{"slug":"two"}' > /dev/null; key left; check "also on a page just opened" "▌▸ Status" marked
+key left enter; check "enter still unfolds" "hidden tail" screen; key enter
+key esc; m open '{"slug":"two"}' > /dev/null; key 2 right; check "→ from a picked answer too" "▌▾━ Asked for" marked; key left left; check "and ←" "▌▾━ Asks you" marked
+check "it stays picked" "2 ◉ no" screen; check "and isn't sent" "^absent$" sh -c "ls $d/inbox 2> /dev/null || echo absent"
+key esc esc; m open '{"slug":"two"}' > /dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do r send -s "$s" -b "$B" $'\e[<65;8;9M'; done
+check "scrolled into a part" "^ Wall 20" screen; key left; check "← is its heading" "▌▾ Walls" marked
+go "▣ View" up; key right; check "→ on a picture is the next part" "▌▾ Walls" marked; once "and doesn't view it" "not found" r capture -s "$s" -b board-viewer
 }
 places() {
 recap
@@ -404,7 +445,7 @@ to picture; put 4; check "the board wins over an extension" "picture +4 +↺ thi
 check "a setting nobody knows is shown" "Not the board's own" sh -c "sed -i.bak 's/title = \"Test\"/title = \"Test\", colour = \"red\"/' $dir/rex/init.lua; $(declare -f r m page); dir=$dir s=$s B=$B; r config reload > /dev/null; page"
 }
 
-case $1 in lines | places | settings | choices | changes) "$1"; finish "$1";; esac
+case $1 in arrows | parts | lines | places | settings | choices | changes) "$1"; finish "$1";; esac
 if [ "$1" = pictures ]; then pictures; finish pictures; fi
 if [ "$1" = tabs ]; then tabs; finish tabs; fi
 
