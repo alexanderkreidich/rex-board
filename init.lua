@@ -728,10 +728,10 @@ local function shown(b) -- what the page shows: a task or a tab
   return b.state.page and (by_slug[at] or tabs[at]) or nil
 end
 
-local function next_tab(b) -- the name in the header after the one on screen, and round again
+local function next_tab(b, by) -- the name in the header after the one on screen, or before it with -1, and round again
   local at = 0
   for i, x in ipairs(tabs) do if x == shown(b) then at = i end end
-  return tabs[at + 1] or tabs[0]
+  return tabs[(at + by) % (#tabs + 1)]
 end
 
 local function turn_to(b, slug) -- the page of a task or a tab; without a slug the list, at the task it was at
@@ -820,8 +820,8 @@ end
 local function hints(b, t)
   local c = b.cache.composer
   if c then return { { "enter", c.action }, { "esc", "cancel" } } end
-  local out = b.state.page and { { "esc", "back" }, { "tab", t and "next" or next_tab(b).title }, { "d", b.state.open and "fold details" or "unfold all" }, { "c", "copy" } }
-    or { { "enter", "open" }, { "n", "new" }, { "tab", next_tab(b).title } }
+  local out = b.state.page and { { "esc", "back" }, { "tab", t and "next" or next_tab(b, 1).title }, { "d", b.state.open and "fold details" or "unfold all" }, { "c", "copy" } }
+    or { { "enter", "open" }, { "n", "new" }, { "tab", next_tab(b, 1).title } }
   if b.state.at == SETTINGS.slug then table.remove(out, 3) end -- nothing there is worth unfolding at once
   local here = b.state.page and b.cache.page and b.cache.page.lines[b.cache.focus or 0] or {}
   if b.state.page and b.cache.pick and not other_choice(b, here) then return { { "enter", "send: " .. b.cache.pick.option }, { "esc", "cancel" } } end
@@ -1030,7 +1030,7 @@ local function composer_key(b, e)
   elseif e.key == "escape" or e.key == "esc" then b.cache.composer = nil
   else composer.key(c, e) end
 end
-local ALIAS = { j = "down", k = "up", escape = "esc", right = "enter", left = "esc", space = "pagedown", page_down = "pagedown", page_up = "pageup" }
+local ALIAS = { j = "down", k = "up", escape = "esc", right = "tab", space = "pagedown", page_down = "pagedown", page_up = "pageup" }
 
 local function move(b, by)
   if b.state.page then
@@ -1197,6 +1197,18 @@ local function use_number(b, t, n, app) -- picks an answer (enter sends it), vie
   b.cache.pick = x
 end
 
+local function to_part(b, by) -- the page's next part, or with -1 the one before, and round again
+  local lines, at, top, rows = b.cache.page.lines, 1, b.cache.top or 0, b.cache.rows or 1
+  local from = b.cache.focus or 0
+  if from <= top or from > top + rows then from = by > 0 and top or top + 1 end -- scrolled away from it
+  for n = 1, #lines do
+    local i = (from + n * by - 1) % #lines + 1
+    if lines[i].anchor or lines[i].fold then at = i break end
+  end
+  b.cache.focus = at
+  if at <= top or at > top + rows - 3 then b.cache.top = math.max(at - 2, 0) end
+end
+
 local function board_key(b, e)
   local key, t, st, page = ALIAS[e.key] or e.key, by_slug[b.state.at or ""], b.state, shown(b)
   b.cache.sel = nil
@@ -1209,23 +1221,12 @@ local function board_key(b, e)
   elseif key == "esc" then if b.cache.pick then b.cache.pick = nil else turn_to(b) end
   elseif key == "d" then
     if st.page then st.open, st.folds, b.cache.focus = not st.open, nil, nil else st.unfold = not st.unfold end
-  elseif key == "tab" and not (st.page and t) then turn_to(b, next_tab(b).slug)
+  elseif key == "tab" or key == "left" then
+    local by = key == "tab" and 1 or -1
+    if not (st.page and t) then turn_to(b, next_tab(b, by).slug) elseif b.cache.page then to_part(b, by) end
   elseif key == "r" and page == SETTINGS and b.cache.page then
     local l = b.cache.page.lines[b.cache.focus or 0]
     if l and l.number then use_number(b, page, l.number, true) end
-  elseif key == "tab" and st.page and b.cache.page then
-    local at, first, top, rows = nil, nil, b.cache.top or 0, b.cache.rows or 1
-    local from = b.cache.focus or top
-    if from < top or from > top + rows then from = top end -- scrolled away from it
-    for i, l in ipairs(b.cache.page.lines) do
-      if l.anchor or l.fold then
-        first = first or i
-        if i > from then at = at or i end
-      end
-    end
-    at = at or first or 1
-    b.cache.focus = at
-    if at <= top or at > top + rows - 3 then b.cache.top = math.max(at - 2, 0) end
   elseif key == "n" and not st.page then compose(b, "New task", "save", board.new)
   elseif not (t or page) then return
   elseif key == "c" and st.page then

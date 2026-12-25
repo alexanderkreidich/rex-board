@@ -3,9 +3,10 @@
 ## Keys
 
 `↑↓` move, `enter` open, `esc` back, `n` new, `s` start its worker, `t` go to its tab, `a` write to it, `x` archive,
-`d` unfold a long group, `tab` the next name in the header: your tabs, [Settings](#the-settings-tab), the list again.
+`d` unfold a long group, `tab` or `→` the next name in the header: your tabs, [Settings](#the-settings-tab), the list again. `←` is the one
+before, so from the list it is Settings.
 
-On a task's page: `↑↓` go line by line, `tab` to the next part, `enter` folds and unfolds a part or picks the answer on the
+On a task's page: `↑↓` go line by line, `tab` or `→` to the next part, `←` to the one before, `enter` folds and unfolds a part or picks the answer on the
 line, `d` unfolds all, `c` copies the page, `1`–`9`
 choose an answer the worker offers (`enter` sends it), show a picture or a video, or open a file. `o` opens the picture or video on the line in its app.
 
@@ -46,7 +47,7 @@ Commands are lists, not shell lines. They can use `{dir}`, `{slug}`, `{title}`, 
 
 ## The Settings tab
 
-The last name in the header, for `tab` or a click. It lists every setting with its value and where that comes from: the
+The last name in the header, for `tab`, the arrows or a click. It lists every setting with its value and where that comes from: the
 default, Rex's `init.lua`, an extension or this board. What differs from the default is bold.
 
 `enter` or a click changes the setting on the line: a number, a text, a path or a list with commas is typed; `lead` and `worker` are chosen
